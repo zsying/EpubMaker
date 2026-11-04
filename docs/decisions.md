@@ -2620,3 +2620,25 @@ runner 拉哪一版 Go，避免 `go` 指令与工具链在版本上半路对不�
 shell 是 PowerShell），其中每条命令都在本机单独跑过并全绿（`go build/vet/test`、`gofmt -l`、
 `tsc --noEmit`、`prettier --check web`、循环 `node --check`）。**第一次 push 才是它真正的第一次
 运行**；如果它红了，先看的是 workflow 而不是代码。
+
+## ADR-56 合并跨目录章节：在真实库上验过，并记下一次差点骗过我的检查
+
+**问题。** `MergeChapters` 现在会把源章节的资源 URL 与站内链接按目录改写（ADR 见上一批提交）。
+单元测试用的是造出来的 xhtml，能覆盖逻辑但不覆盖真实书的写法；而这件事的失败形态是"图片裂了"，
+不是"报错了"，只有真的打开一本书才看得见。
+
+**做法。** 把 `~/.epubmaker` 复制到临时目录（只复制 db 与那一本书的 `content/`），用
+`EPUBMAKER_HOME` 指过去，再跑一次真实合并：77 本书、**6 本跨目录**；选中 `titlepage.xhtml`
+（根目录）← `text/part0008_split_001.html`，源章节引用 `../images/00005.jpeg`。合并后正文里是
+`images/00005.jpeg`，文件在盘上，**0 条断链**。把 `RebaseDocLinks` / `RebaseResourceUrls` 两行
+删掉再跑，正文里留着 `../images/00004.jpeg`——从根目录出发逃出书根，检查变红。
+
+这个一次性检查（`internal/realmergecheck`，`EPUBMAKER_REAL_DATA=1` 才跑）**已删除**：它要求
+一份真实库，留在仓库里只会成为一条永远 skip 的测试。
+
+**差点骗过我的地方（值得记住）。** 第一版检查用 `html.CollectReferences(body, target.Href)` 把
+引用解析成路径再 `os.Stat`，断言全绿——即使改写被删掉也全绿。原因是 `NormalizeHref`（
+`html.go:100`）会**剥掉开头的 `../`**：那是给 zip 内部路径用的，压缩包里本来就逃不出去。于是
+`../images/x.jpeg` 被"解析"成 `images/x.jpeg`，正好命中根目录下真实存在的同名文件。浏览器不这
+么算——它按 `path.Join` 走，`../` 就是真的回到上一层。**判据改成原始属性值 + `path.Join`**，才会
+在缺改写时变红。以后凡是验"合并/移动之后的路径"，都不要借 `ResolveHref` 的眼睛。
