@@ -34,4 +34,5 @@ app/cmd/mobile/build/android/app/src/main/assets/
 
 # 门禁产物（截图随手可重跑，不入库）
 web/e2e/shots/
+web/e2e/shots-inset/
 web/e2e/tmp/

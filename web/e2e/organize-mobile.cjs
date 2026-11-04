@@ -18,14 +18,14 @@
 const fs = require('fs');
 const path = require('path');
 const __e2e = require('./e2e-paths.cjs');
-const __dir = __e2e.DIR, __fx = __e2e.FIXTURES, __sh = __e2e.SHOTS, __tmp = __e2e.TMP;
+const __dir = __e2e.DIR, __fx = __e2e.FIXTURES, __sh = __e2e.SHOTS, __tmp = __e2e.TMP, __data = __e2e.DATA;
 const { chromium } = require('playwright-core');
 
 const BASE = 'http://localhost:4173';
 const SHOTS = __sh;
 fs.mkdirSync(SHOTS, { recursive: true });
 
-const XHTML = fs.readFileSync(__tmp + '/ch1.xhtml', 'utf8');
+const XHTML = fs.readFileSync(__data + '/ch1.xhtml', 'utf8');
 const BODY = XHTML.slice(XHTML.indexOf('<body>') + 6, XHTML.indexOf('</body>'));
 const HTML = Array.from({ length: 4 }, () => BODY).join('\n');
 

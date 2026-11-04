@@ -454,7 +454,16 @@ async function desktopRun() {
     check('tapping the mask closes the panel', (await page.locator('.ai-sheet').count()) === 0);
   }
 
-  check('no unexpected 404s', four04.every((u) => u.includes('favicon')), four04.join(', '));
+  check(
+    'no unexpected 404s',
+    // /wails/runtime.js is expected here: the gates run in a plain browser,
+    // which has no host to serve it. Two of them, because the reader subscribes
+    // to two host events (dropped file, shared import) and each subscription
+    // re-attempts the import — that is the app telling itself "no backend",
+    // not a missing asset.
+    four04.every((u) => u.includes('favicon') || u.includes('/wails/runtime.js')),
+    four04.join(', '),
+  );
   await browser.close();
 }
 
