@@ -159,6 +159,24 @@ const pressBack = (page) =>
     await page.close();
   }
 
+  /* --------- a restored document on a tab root: the tab must still work ---- */
+  /* Same root cause, other half: the tab bar decided 书架 by `idx > 0` alone,
+     so on a document that booted at idx 0 the shelf tab did nothing at all —
+     a dead button on 我的 / 生词本 / AI after Android restored the app. */
+  for (const root of ['/me', '/vocab', '/ai']) {
+    const page = await open(browser, root);
+    const before = await state(page);
+    await page.locator('.tabbar-item:has-text("书架")').click();
+    await sleep(700);
+    const after = await state(page);
+    check(
+      `${root} as a lone document: the 书架 tab still goes home`,
+      before.idx === 0 && before.path === root && after.path === '/' && after.idx === 0,
+      `${JSON.stringify(before)} -> ${JSON.stringify(after)}`,
+    );
+    await page.close();
+  }
+
   /* ---------------- the ordinary stack is untouched ----------------------- */
   {
     const page = await open(browser, '/');
