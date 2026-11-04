@@ -222,15 +222,22 @@
   `cd web && npx tsc --noEmit`。改了前端还要 `cd web && npm run build && node ../scripts/sync-frontend-dist.js`
   才会进入二进制（`//go:embed all:frontend/dist`）——这个脚本按 `path.resolve('dist')` 找产物，
   **必须在 `web/` 下跑**，在仓库根直接跑会报 `frontend dist not found`。
-- **交互回归脚本在 `D:\tmp\epub-verify`（仓库外）**：`web/dist` 起 `vite preview --port 4173`，
-  用系统 Edge（`channel: 'msedge'`，**必须 `--no-proxy-server`，地址用 `localhost` 而不是 127.0.0.1**）。
-  桌面向：`verify` `esc` `drop` `shelf` `vocab-schedule`；触摸向：`mobile.cjs`（390×844，tap / swipe /
+- **交互回归门禁在仓库里**：`web/e2e/*.cjs`，跑 `npm run test:e2e`（全部）或
+  `npm run test:e2e -- mobile shelves`（指定几条）。runner 自己起 `vite preview --port 4173`，
+  没起就起、跑完关掉；用系统 Edge（`channel: 'msedge'`，**必须 `--no-proxy-server`，地址用
+  `localhost` 而不是 127.0.0.1**）。截图落在 `web/e2e/shots`（gitignore）。前提：`web/dist` 是新的
+  （`npm run build:web`），且 `playwright-core` 可解析（装上，或 `NODE_PATH=<含它的目录>`）。
+  桌面向：`verify` `esc` `drop` `shelf` `vocab-schedule`；触摸向：`mobile`（390×844，tap / swipe /
   长按选区）；按功能：`shelves`（多书架）、`shelf-back`（书架上的返回层级：多选与弹层）、
-  `pull-mark`（下拉贴标签）、`listen-native`（听书桥）、
-  `barfit`（听书条形不省略）、`listen-follow`（跟随 / 标记 / 跳句带页）。**动 `Reader.tsx`、
-  `usePageTurns.ts`、`textOffset.ts`、`useAnchoredOverlay.ts` 或 `useListenSession.ts` 就要桌面向与
-  触摸向都跑一遍**（翻页与手势另加 `pageturn-chapter` / `pageturn-drag` / `turn-sensitivity` /
-  `tap-hold` / `scroll-tap` / `progress-hide`），具体条数与要钉住的断言写在各条红线里。
+  `pull-mark`（下拉贴标签）、`listen-native`（听书桥）、`listen-follow`（跟随 / 标记 / 跳句带页）、
+  `doclink`（正文内链接）、`opds` / `opds-back` / `opds-page-scroll`（书库分页与层级）。
+  **动 `Reader.tsx`、`usePageTurns.ts`、`textOffset.ts`、`useAnchoredOverlay.ts` 或
+  `useListenSession.ts` 就要桌面向与触摸向都跑一遍**（翻页与手势另加 `pageturn-drag` /
+  `turn-sensitivity` / `tap-hold` / `tap-turn` / `scroll-tap` / `progress-hide`），具体条数与要钉住的
+  断言写在各条红线里。
+- **真机（Android WebView）门禁不在仓库里**，也无法自动化：它要一台插着 USB 的手机、
+  `adb forward` 与 `D:\tmp\phone.mjs` 的 CDP 封装。验收步骤见
+  `docs/troubleshooting.md` 的「真机（Android）」。
 - **格式化前端只用 `npm run format`**（= `prettier --write web/src`，配置在仓库根的
   `.prettierrc.json`：单引号、`printWidth: 100`、LF；已对齐基线，幂等，跑完只动手写的那几行，
   `npm run format:check` 永远应该全绿）。**不要裸跑 `npx prettier --write`**：没有配置时 npx 会拉

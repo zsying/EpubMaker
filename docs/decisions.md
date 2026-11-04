@@ -2563,3 +2563,33 @@ Go 侧新增 24 条：`lock_guard_test.go` 2 条（33 个出口 + 解锁恢复�
 4 条。变异验证：去掉 `checkImportSize` → 文件大小那条红（错误变成"不是有效的 EPUB"，证明检查
 顺序）；去掉归档预算 → 3 条红；去掉缺章检查 → 红（错误变成 nil）；把 `committed` 恒置真 →
 "失败导入留下了目录"红（`before=0 after=1`）。`go test ./...`、`go vet`、`gofmt` 干净。
+
+## ADR-54 门禁进仓库：能重跑的断言才算门禁
+
+**问题。** `AGENTS.md` 里写着"改 `Reader.tsx` 就要跑这几条"，而全部脚本在 `D:/tmp/epub-verify`，
+一个仓库外、只存在于一台机器上的目录。换机器、重装系统、误删，这些断言就没了；对着文档的人只有一个
+选项：相信它。更糟的是文档**点名了并不存在的脚本**（`barfit`、`pageturn-chapter`、
+`tocanchor`、`wdsort`、`share` 等 18 个），照着做只会得到"文件不存在"。
+
+**决定。** 38 个浏览器门禁搬进 `web/e2e/`，路径全部相对化，附一个 runner。
+
+1. **绝对路径只有三处**（fixtures、截图、临时目录），收进 `e2e-paths.cjs`，可用
+   `EPUBMAKER_GATE_*` 覆盖。搬迁时 50 处字面量一次性改写，改完全部 `node --check` 通过、
+   `grep D:/tmp` 为零。
+2. **`npm run test:e2e`**：没起预览就自己起 `vite preview --port 4173`，跑完关掉；逐条汇总
+   pass/fail，任一条红则退出码非零。`playwright-core` 不 vendored（几十 MB，且跟着 Edge 走），
+   仓库里装或 `NODE_PATH` 指过去，缺了就明确报怎么补。
+3. **截图不入库**（`web/e2e/shots`）。断言本身是文本，截图只是出问题时的证据。
+4. **真机门禁留在仓库外**：它要一台插着 USB 的安卓机、`adb forward` 和 CDP 封装，写进 CI 或
+   写进仓库都是假的自动化。步骤在 `docs/troubleshooting.md`，不进 `web/e2e`。
+5. **文档改成"以目录为准"**：`AGENTS.md` 列出跑法、覆盖面和前提，不再逐条背诵文件名——名单由
+   `ls web/e2e` 决定，`run.cjs --list` 也能问。
+
+**否决。** ① 把 `D:/tmp/epub-verify` 整个 55 MB 目录（含 27 MB 截图、`probe-*` / `dbg-*` 一次性
+脚本、日志）打进仓库：真正被文档承诺的是那 38 条，其余的会变成没人敢删的历史垃圾。② 现在就把门禁
+接进 CI：20 k 行脚本每条起一次浏览器，要装 chromium、跑十几分钟，而 CI 的价值先来自
+`go test` / `tsc` / `prettier`——那是另一件事（下一步），两者分开看。③ 把 `playwright-core` 提成
+devDependency 并重建 lock：这台机器上 `npm install` 要走网络，而门禁本身不需要仓库拥有它。
+
+**证据。** `NODE_PATH=… node web/e2e/run.cjs mobile shelf-back opds-page-scroll doclink`：
+193 + 12 + 14 + 10 条全绿，runner 自己起的预览、跑完自己关；`grep -r "D:/tmp" web/e2e` 零命中。
