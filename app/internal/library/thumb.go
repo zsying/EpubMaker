@@ -49,7 +49,13 @@ func thumbHref(coverHref string) string { return coverHref + thumbSuffix }
 
 // A cover that cannot be decoded will never become decodable; remembering the
 // failure keeps the shelf from re-attempting a WEBP decode on every visit.
-var thumbFailed sync.Map // href -> struct{}
+//
+// Keyed by book as well as href, because hrefs are named after the role, not
+// the book: `cover.jpeg` alone was shared by 14 books in a 61-book library, so
+// one truncated file disabled the thumbnails of the other thirteen.
+var thumbFailed sync.Map // failedKey(book, href) -> struct{}
+
+func failedKey(bookID, coverHref string) string { return bookID + "\x00" + coverHref }
 
 // thumbWarm guards the one background pass that fills in thumbnails for books
 // imported before thumbnails existed.
@@ -78,7 +84,8 @@ func thumbFor(bookID, coverHref string) ([]byte, bool) {
 	if b, ok := readThumb(bookID, coverHref); ok {
 		return b, true
 	}
-	if _, bad := thumbFailed.Load(coverHref); bad {
+	key := failedKey(bookID, coverHref)
+	if _, bad := thumbFailed.Load(key); bad {
 		return nil, false
 	}
 	raw, err := storage.ReadContent(bookID, coverHref)
@@ -87,7 +94,7 @@ func thumbFor(bookID, coverHref string) ([]byte, bool) {
 	}
 	out, err := writeThumb(bookID, coverHref, raw)
 	if err != nil {
-		thumbFailed.Store(coverHref, struct{}{})
+		thumbFailed.Store(key, struct{}{})
 		return nil, false
 	}
 	return out, true

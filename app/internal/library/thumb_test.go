@@ -175,6 +175,31 @@ func TestUndecodableCoverFallsBackToTheOriginal(t *testing.T) {
 	}
 }
 
+// Covers are named after their role, not their book: `cover.jpeg`,
+// `OEBPS/Images/cover.jpg`. In a real library that is 10 hrefs shared by 39
+// books, so a failure cache keyed by the href alone silently disables the
+// thumbnail of every book that happens to share the name — until the process
+// restarts, and again after the broken book is deleted and re-imported.
+func TestOneBrokenCoverDoesNotPoisonAnotherBook(t *testing.T) {
+	const href = "covers/cover.jpg"
+	broken := "book-thumb-poison-a"
+	healthy := "book-thumb-poison-b"
+
+	if err := writeCoverFile(t, broken, href, []byte("truncated jpeg")); err != nil {
+		t.Fatalf("write broken: %v", err)
+	}
+	if _, ok := thumbFor(broken, href); ok {
+		t.Fatal("a corrupt cover produced a thumbnail")
+	}
+
+	if err := writeCoverFile(t, healthy, href, bigCover(t)); err != nil {
+		t.Fatalf("write healthy: %v", err)
+	}
+	if _, ok := thumbFor(healthy, href); !ok {
+		t.Fatal("the second book's cover was skipped: the failure was remembered by href, not by book")
+	}
+}
+
 // The list answer must not carry a full cover when a thumbnail exists — that
 // is the whole fix. The single-book answer keeps both, for the editor.
 func TestListAnswerShipsOnlyTheThumbnail(t *testing.T) {
