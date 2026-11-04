@@ -221,7 +221,8 @@
 - **交互回归脚本在 `D:\tmp\epub-verify`（仓库外）**：`web/dist` 起 `vite preview --port 4173`，
   用系统 Edge（`channel: 'msedge'`，**必须 `--no-proxy-server`，地址用 `localhost` 而不是 127.0.0.1**）。
   桌面向：`verify` `esc` `drop` `shelf` `vocab-schedule`；触摸向：`mobile.cjs`（390×844，tap / swipe /
-  长按选区）；按功能：`shelves`（多书架）、`pull-mark`（下拉贴标签）、`listen-native`（听书桥）、
+  长按选区）；按功能：`shelves`（多书架）、`shelf-back`（书架上的返回层级：多选与弹层）、
+  `pull-mark`（下拉贴标签）、`listen-native`（听书桥）、
   `barfit`（听书条形不省略）、`listen-follow`（跟随 / 标记 / 跳句带页）。**动 `Reader.tsx`、
   `usePageTurns.ts`、`textOffset.ts`、`useAnchoredOverlay.ts` 或 `useListenSession.ts` 就要桌面向与
   触摸向都跑一遍**（翻页与手势另加 `pageturn-chapter` / `pageturn-drag` / `turn-sensitivity` /
