@@ -175,7 +175,13 @@ async function run(ctx, tag, screenshots) {
       `${g.chipRadius}/${g.chipFont}`);
     check(`${tag}: ${p.name} chip 行高 = 书架 (${base.rowH})`, g.rowH === base.rowH, `${g.rowH}`);
     check(`${tag}: ${p.name} 滚动区顶边 = 书架 (${base.scrollTop})`, g.scrollTop === base.scrollTop, `${g.scrollTop}`);
-    check(`${tag}: ${p.name} 头部单行 (h1 ${base.h1H}px)`, g.h1H === base.h1H && g.headH === base.headH,
+    // The header row must be the same height on all three tabs — that is what
+    // decides where the list starts. The h1 *inside* it need not be: the shelf's
+    // title is a pill (18px on a phone, a switcher rather than a word) while the
+    // other two are plain text. What must never happen is the pill making the
+    // row taller, which is exactly what it did — 8px, on desktop only, so the
+    // grid moved every time you switched tabs. `h1H` stays in the detail line.
+    check(`${tag}: ${p.name} 头部行高 = 书架 (${base.headH}px)`, g.headH === base.headH,
       `${g.headH}/h1 ${g.h1H}`);
   }
   check(`${tag}: 三页都有 chip 行`, PAGES.every((p) => probes[p.name].chips >= 2),

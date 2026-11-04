@@ -7511,6 +7511,13 @@ html[data-app-theme='midnight'] .turn-veil-band {
    than a row of chips: a shelf may be locked, and switching to it may need a
    password, which only a sheet can ask for. */
 
+/* The shelf's title is a control, so it is laid out as one: a single flex item
+   whose own margins decide how much of the row it takes. */
+.page.shell > .lib-head > h1.lib-title {
+  display: flex;
+  align-items: center;
+}
+
 .shelf-pill {
   display: inline-flex;
   align-items: center;
@@ -7523,8 +7530,15 @@ html[data-app-theme='midnight'] .turn-veil-band {
   max-width: calc(100% + 9px);
   min-width: 0;
   /* Negative left margin keeps the text optically on the page's margin: the
-     padding is what makes the pill a target, not what makes it a title. */
-  margin-left: -9px;
+     padding is what makes the pill a target, not what makes it a title.
+     The same holds vertically — the 3px of padding and 1px of border on each
+     side are the hit area, and they used to be paid for by the layout: the
+     shelf's title bar stood 8px taller than 生词本's and AI's, so switching
+     tabs moved the whole grid down by 8px on a desktop (three-rows gate,
+     1280). Pulled back out here; `.lib-title` is a flex column so the negative
+     margins actually count (an inline button's margins do not shrink a line
+     box). */
+  margin: -4px 0 -4px -9px;
   padding: 3px 8px 3px 9px;
   border: 1px solid transparent;
   border-radius: 9px;
