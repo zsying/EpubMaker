@@ -54,7 +54,7 @@ export default function About() {
 
   return (
     <div className="page about-page">
-      <SubHeader title="关于" />
+      <SubHeader title="关于" backTo="/me" />
 
       <div className="about-hero">
         <span className="about-mark" aria-hidden="true">

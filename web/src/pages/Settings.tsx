@@ -89,7 +89,9 @@ export default function Settings() {
 
   return (
     <div className="page settings-page">
-      <SubHeader title="设置" />
+      {/* 设置 lives under 我的, so that is also where a back press goes when the
+          page was opened cold and has no history behind it. */}
+      <SubHeader title="设置" backTo="/me" />
 
       <div className="st-grp">
         <div className="st-grp-title">外观</div>

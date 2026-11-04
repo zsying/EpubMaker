@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import Library from './pages/Library';
 import Reader from './pages/Reader';
 import Editor from './pages/Editor';
@@ -52,6 +52,7 @@ function DesktopOnly({ children }: { children: ReactNode }) {
 
 export default function App() {
   const loc = useLocation();
+  const nav = useNavigate();
   const isReader = /\/books\/[^/]+\/read/.test(loc.pathname);
   // The bottom tab bar belongs to the four top-level destinations only;
   // second-level pages (设置/书签/回收站/…) are stacked on top of them and
@@ -74,6 +75,18 @@ export default function App() {
   useEffect(() => {
     void syncLogTimezone();
   }, []);
+
+  // The back gesture's way "up" when the page has nothing behind it — a restored
+  // WebView boots straight on a deep URL, and the router has nothing to pop.
+  // `backNav` only decides *where*; the router is the only one that can navigate,
+  // and it lives in this component.
+  useEffect(() => {
+    const w = window as unknown as { __wailsGoUp?: (to: string) => void };
+    w.__wailsGoUp = (to: string) => nav(to, { replace: true });
+    return () => {
+      delete w.__wailsGoUp;
+    };
+  }, [nav]);
 
   // Books shared to EpubMaker from another app (WeChat, browser, file manager)
   // arrive as copied cache paths. Import them wherever the user happens to be,

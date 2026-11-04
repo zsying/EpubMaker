@@ -142,7 +142,7 @@ export default function Logs() {
 
   return (
     <div className="page logs-page">
-      <SubHeader title="诊断日志">
+      <SubHeader title="诊断日志" backTo="/settings">
         <button className="btn sm" onClick={() => void load()} disabled={busy}>
           刷新
         </button>

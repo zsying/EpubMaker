@@ -90,7 +90,7 @@ export default function WifiShare() {
 
   return (
     <div className="page wifi-page">
-      <SubHeader title="Wi-Fi 传书" />
+      <SubHeader title="Wi-Fi 传书" backTo="/me" />
 
       <div className="wifi-hero">
         <div className={`wifi-orb${running ? ' on' : ''}`}>

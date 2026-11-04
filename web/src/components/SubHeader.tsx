@@ -1,6 +1,6 @@
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { closeForNavigation, navigationDepth } from '../backNav';
+import { closeForNavigation, navigationDepth, setUpTarget } from '../backNav';
 
 /**
  * How many entries stand behind this page.
@@ -58,6 +58,16 @@ export default function SubHeader({
   hideTagOnPhone?: boolean;
 }) {
   const nav = useNavigate();
+
+  // The hardware back gesture needs the same "up" this chevron uses, for the
+  // case with nothing behind the page at all (a restored WebView booting on
+  // this URL). Declaring it here keeps the two from disagreeing.
+  useEffect(() => {
+    if (!back) return;
+    setUpTarget(backTo);
+    return () => setUpTarget(null);
+  }, [back, backTo]);
+
   return (
     <div className="sub-head">
       {back && (
