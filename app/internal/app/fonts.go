@@ -86,7 +86,7 @@ func (b *Backend) DownloadFont(file, url string) (*FontInfo, error) {
 		return nil, err
 	}
 
-	resp, err := http.Get(url) //nolint:noctx // a blocking binding call; the UI owns cancellation
+	resp, err := downloadHTTPClient().Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("下载失败: %w", err)
 	}

@@ -78,7 +78,7 @@ func (b *Backend) DownloadDict(id string) (map[string]any, error) {
 
 	if _, err := os.Stat(csvPath); err != nil {
 		// No cached copy — download one.
-		resp, err := http.Get(src.URL) //nolint:noctx // a blocking binding call; the UI owns cancellation
+		resp, err := downloadHTTPClient().Get(src.URL)
 		if err != nil {
 			return nil, fmt.Errorf("下载失败: %w", err)
 		}
