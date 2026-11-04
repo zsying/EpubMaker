@@ -76,6 +76,9 @@ func RenderChapter(bookID, chapterID string) (*ChapterRender, error) {
 func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	// Where the book lands is decided once, before anything is written.
 	shelf := resolveImportShelf(shelfID)
+	if err := checkImportSize(filePath); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, err
@@ -99,16 +102,51 @@ func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	bookID := uid()
 	ts := nowIso()
 
+	// Everything written from here on is provisional: the row that makes it a
+	// book comes last, so a failed import has to take the directory with it.
+	// Left behind it is an orphan nothing ever collects — ListTrash shows those
+	// as a book whose record was deleted, and the files stay forever.
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(storage.BookDir(bookID))
+		}
+	}()
+
+	// A chapter document is the book; an image is decoration. So an unreadable
+	// resource is still skipped (one broken picture is not a reason to refuse
+	// the book), while an unreadable chapter aborts the whole import — storing
+	// it would produce a book with a blank chapter in the middle, which reads
+	// exactly like a bug in the reader.
+	spineDoc := make(map[string]bool, len(parsed.Spine))
+	for _, item := range parsed.Spine {
+		spineDoc[item.Href] = true
+	}
 	sizes := map[string]int64{}
 	for href, entry := range parsed.Entries {
 		buf, e := epub.ReadEntry(entry)
 		if e != nil {
+			if errors.Is(e, epub.ErrArchiveTooBig) || spineDoc[href] {
+				return nil, e
+			}
 			continue
 		}
 		if e := storage.WriteContent(bookID, href, buf); e != nil {
+			if spineDoc[href] {
+				return nil, fmt.Errorf("写入 %s 失败：%w", href, e)
+			}
 			continue
 		}
 		sizes[href] = int64(len(buf))
+	}
+	// A spine entry the archive cannot produce is a chapter that renders empty,
+	// which the reader has no way to tell from a bug in itself. The manifest may
+	// name files the zip never carried; that is a broken book, not a skipped
+	// picture, so the import fails instead of storing it half-alive.
+	for _, item := range parsed.Spine {
+		if _, ok := sizes[item.Href]; !ok {
+			return nil, fmt.Errorf("章节文件缺失或无法解压：%s", item.Href)
+		}
 	}
 	// Parsed entries are no longer needed; drop the handle map to free memory.
 	parsed.Entries = nil
@@ -193,6 +231,9 @@ func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	}); err != nil {
 		return nil, err
 	}
+	// The row exists now, so the directory is the book's home rather than a
+	// half-finished import: from here on it must survive a later failure.
+	committed = true
 
 	// Build the shelf preview now, while the import is still what the reader is
 	// waiting on: done later, the first visit to the shelf would pay for it.
@@ -201,6 +242,25 @@ func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	}
 
 	return GetBook(bookID)
+}
+
+// checkImportSize applies maxUploadSizeMb before the file is read into memory.
+// Statting first is the whole point: reading a 4 GB file and then complaining
+// about its size means the heap paid for the answer.
+func checkImportSize(path string) error {
+	limit := int64(config.Get().MaxUploadSizeMb) << 20
+	if limit <= 0 {
+		return nil
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Size() > limit {
+		return fmt.Errorf("文件 %.1f MB 超过导入上限 %d MB（config.json 的 maxUploadSizeMb）",
+			float64(fi.Size())/(1<<20), limit>>20)
+	}
+	return nil
 }
 
 func insertBookStmt(d *sql.DB, id, title, author, language, publisher, description, identifier string, cover sql.NullString, sourceName, ts, tocJSON, fileHash, shelfID string) error {

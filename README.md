@@ -104,7 +104,7 @@ cd app && go run ./cmd/dictimport /path/to/ecdict.csv
   "tmpDir": "tmp",
   "dictDir": "dict",
   "logLevel": "info",       // debug | info | warn | error
-  "maxUploadSizeMb": 300,
+  "maxUploadSizeMb": 300,   // 单个 epub 的大小上限（0 = 不限制），在文件被读进内存之前就拦
   "keepOriginalEpub": true  // 导入时是否保留原始 epub 副本
 }
 ```

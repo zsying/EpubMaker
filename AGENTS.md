@@ -61,6 +61,10 @@
 8. **导入只认文件路径，不接受上传**。拖放走原生（`EnableFileDrop` → `WindowFilesDropped` →
    `epub:dropped` 事件，`web/src/filedrop.ts` 订阅），**不要**读 `e.dataTransfer.files`：webview 给的
    `File` 没有路径，缺了原生监听连默认行为都拦不住。为什么见 ADR-9。
+   **导入必须有三条上限**（`epub.MaxEntries` / `MaxEntryBytes` / `MaxTotalBytes`，ADR-53），且都在
+   **解压之前**生效：zip 的中央目录是"承诺"，不查就等于让 1 MB 的包写满磁盘。`maxUploadSizeMb` 管
+   压缩包本身，在 `os.Stat` 之后、`os.ReadFile` 之前——先读进内存再判断等于让堆替这个决定付账。
+   导入失败要带走 `books/<id>/`（`committed` defer），spine 文档读不出来整单失败、不许静默跳过。
 
 ### 正文渲染
 

@@ -2526,3 +2526,40 @@ Go 侧新增 24 条：`lock_guard_test.go` 2 条（33 个出口 + 解锁恢复�
 能打开、能覆盖、失败不留半截、锁定书架拒绝导出）、`db_test.go` 1 条隔离守卫、其余为既有用例适配。
 `go test ./...`、`go vet`、`gofmt`、`tsc`、`prettier` 干净；`shelves` 54、`verify` 19、`mobile` 193
 回归全绿。
+
+## ADR-53 导入要有上限，而且上限要在读之前生效
+
+**问题。** `maxUploadSizeMb` 从 web 版带过来，全仓库**只有读取、没有任何使用点**——它是个装饰。
+同时 `epub.ReadEntry` 就是 `io.ReadAll(rc)`：zip 中央目录里写着每条多大，读取器就按那个数给。
+一个 1 MB 的压缩包可以声明（并真的解出）几十 GB，先写满手机磁盘，再把堆撑爆。这不是"导入慢"，
+是"点一下导入就能让应用死掉"。
+
+**决定。**
+
+1. **三条上限**（`epub` 包）：`MaxEntries` 20000、`MaxEntryBytes` 64 MB、`MaxTotalBytes` 1 GiB。
+   正常带几百张扫描图的 EPUB 离这三条都差两个数量级。**它们是变量不是常量**，唯一原因是测试可以
+   把它调小，不必造 GB 级 fixture；运行期没有任何代码写它们。
+2. **先看声明，再解压**（`checkArchiveBounds`，在 `zip.NewReader` 之后、`parseZip` 之前）。答案的
+   代价不能超过被拒绝的攻击本身：一个 10 GB 的声明必须在不读任何数据的情况下被拒。
+3. **`ReadEntry` 有界**：先查声明值，再用 `io.LimitReader` 兜一层。第二层在当前代码里**够不到**
+   （`archive/zip` 的 `checksumReader` 一旦读出比声明多的字节就返回 `ErrFormat`，声明为 0 也一样），
+   所以它是"标准库哪天松了"的保险，不是可测分支——**没有为它写测试**，写了也是假绿。
+4. **`maxUploadSizeMb` 真正接上**，在 `ImportEpub` 里 **`os.Stat` 之后、`os.ReadFile` 之前**。
+   先读 4 GB 再抱怨大小，等于让堆替这个决定付账。0 表示不限制。
+5. **失败的那一半不留垃圾。** `bookID` 一生成就挂 `committed := false` 的 defer：行插成功才置真，
+   否则 `os.RemoveAll(BookDir(bookID))`。以前 DB 事务失败会留下 `books/<id>/`，`ListTrash` 把它
+   显示成"原记录已删除"，而没有任何东西会去收。
+6. **"读不出来的章节"不再是静默降级。** 资源（图片、字体）读失败照旧跳过——一张坏图不值得退整本；
+   但 **spine 里的文档**读失败、写失败、或根本不在包内，整单失败。存下来的书中间空一章，和阅读器
+   的 bug 长得一模一样，用户没法区分。
+
+**否决。** ① 在导入循环里再记一份实际字节总数做总量预算：声明总量已经先查过，而 `archive/zip`
+按声明值封顶（见上），这份账**恒等于**声明值，写出来也永远红不了——就是上一批 `UpdateBook` 那种
+假绿的翻版。② 把 `MaxEntries` 之类做成 `config.json` 的字段：没人需要调，多一个字段就是多一处
+会和代码不同步的真相。③ 解压失败时"跳过这一条，返回 warnings"：需要 UI 改动，而且用户对
+"我的书少了一章"这种警告没有可执行的动作——当场失败更诚实。
+
+**证据。** 新增 `app/internal/epub/limits_test.go` 5 条、`app/internal/library/import_limit_test.go`
+4 条。变异验证：去掉 `checkImportSize` → 文件大小那条红（错误变成"不是有效的 EPUB"，证明检查
+顺序）；去掉归档预算 → 3 条红；去掉缺章检查 → 红（错误变成 nil）；把 `committed` 恒置真 →
+"失败导入留下了目录"红（`before=0 after=1`）。`go test ./...`、`go vet`、`gofmt` 干净。

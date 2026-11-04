@@ -55,14 +55,86 @@ type Metadata struct {
 	Identifier  string
 }
 
+// What one book is allowed to expand to.
+//
+// A zip is a set of promises: the central directory says how large each entry
+// will be, and the reader believes it one entry at a time. A 1 MB archive can
+// therefore hand out tens of gigabytes — filling the phone's disk, or the heap,
+// before anything is on screen. The numbers below are deliberately loose: a
+// novel with a few hundred scanned pages is still two orders of magnitude under
+// every one of them.
+//
+// They are variables rather than constants so tests can shrink them instead of
+// building gigabyte fixtures. Nothing in the running app writes to them.
+var (
+	// MaxEntries caps how many files one book may contain.
+	MaxEntries = 20000
+	// MaxEntryBytes caps a single file inside it (one chapter, one image).
+	MaxEntryBytes int64 = 64 << 20
+	// MaxTotalBytes caps what the whole archive may expand to.
+	MaxTotalBytes int64 = 1 << 30
+)
+
+// ErrArchiveTooBig marks "this archive is outside the limits", as opposed to
+// "this entry is broken": an import has to reject the book rather than skip the
+// part it could not read, or it would store a book with chapters missing. The
+// text is user-facing — it ends up in a toast — so it is written as the start of
+// a sentence, with the specific number appended by the caller.
+var ErrArchiveTooBig = errors.New("文件超出导入限制")
+
+const mb = 1 << 20
+
 // ReadEntry reads the full (decompressed) bytes of a zip entry.
+//
+// The declared size is checked first, so an entry that admits to being huge is
+// refused before any work is done. The bounded read behind it is belt and
+// braces: archive/zip already stops a reader that produces more bytes than the
+// header promised (checksumReader returns ErrFormat), so the two together mean
+// no entry can be read past the limit even if one of them changed.
 func ReadEntry(f *zip.File) ([]byte, error) {
+	if f.UncompressedSize64 > uint64(MaxEntryBytes) {
+		return nil, fmt.Errorf("%w: %s 声明解压后 %.1f MB", ErrArchiveTooBig, f.Name,
+			float64(f.UncompressedSize64)/mb)
+	}
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	b, err := io.ReadAll(io.LimitReader(rc, MaxEntryBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > MaxEntryBytes {
+		return nil, fmt.Errorf("%w: %s 实际解压超过 %.1f MB", ErrArchiveTooBig, f.Name,
+			float64(MaxEntryBytes)/mb)
+	}
+	return b, nil
+}
+
+// checkArchiveBounds rejects an archive whose *declared* contents are outside
+// the limits — before a single byte is decompressed, which is the point: the
+// answer must not cost more than the attack it is refusing.
+func checkArchiveBounds(zr *zip.Reader) error {
+	if len(zr.File) > MaxEntries {
+		return fmt.Errorf("%w: %d 个文件，超过 %d 个上限", ErrArchiveTooBig, len(zr.File), MaxEntries)
+	}
+	var total uint64
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if f.UncompressedSize64 > uint64(MaxEntryBytes) {
+			return fmt.Errorf("%w: %s 声明解压后 %.1f MB", ErrArchiveTooBig, f.Name,
+				float64(f.UncompressedSize64)/mb)
+		}
+		total += f.UncompressedSize64
+		if total > uint64(MaxTotalBytes) {
+			return fmt.Errorf("%w: 解压后总量超过 %.0f MB", ErrArchiveTooBig,
+				float64(MaxTotalBytes)/mb)
+		}
+	}
+	return nil
 }
 
 // textOf extracts trimmed text from an XMLNode character-data value (which our
@@ -284,6 +356,9 @@ func ParseEpub(data []byte) (*ParsedEpub, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data[offset:]), int64(len(data)-offset))
 	if err != nil {
 		return nil, fmt.Errorf("不是有效的 EPUB（zip 解析失败）: %w", err)
+	}
+	if err := checkArchiveBounds(zr); err != nil {
+		return nil, err
 	}
 	return parseZip(zr)
 }

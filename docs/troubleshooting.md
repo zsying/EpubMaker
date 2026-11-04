@@ -61,6 +61,8 @@
 | 拆分页左右两栏一起滚 | Grid 行高按内容撑开、页面高度不确定 | flex 分栏 + `min-height:0` + `overflow-y:auto`，页面高度用确定值（如 `calc(100vh - 56px)`） |
 | 单独 `-run` 某个 db 测试后，真实书架里多出 `a`/`b`/`next` | `config.Get()` 是进程单例，路径在**第一次**调用时就定死了，之后的 `t.Setenv` 是空操作 | 用 `db` 包的 `isolateHome(t)`（`Close` + `config.Load(true)` + cleanup 恢复并重读），不要裸 `t.Setenv` |
 | 锁守卫的测试绿了，但书名/阅读进度其实被改了 | `UpdateBook` 先写库、最后调 `GetBook` 拿返回值才报 `ErrShelfLocked`——返回对的错误 ≠ 什么都没做 | 断言副作用本身：`assertShelfUntouched` 逐项核对，别只看 `errors.Is` |
+| 导入报"文件超出导入限制"，但这本书明明不大 | `epub` 的三条上限（20000 个文件 / 单文件 64 MB / 解压总量 1 GiB）里被撞到了一条；`maxUploadSizeMb` 管的是**压缩包本身**，两者不同 | 先看错误后半句是哪一个数（条数 / 单文件 / 总量）。真需要放宽就改 `epub.Max*`，别只调 `maxUploadSizeMb`——那个数改多大都救不了 zip bomb |
+| 导入失败后 `books/` 下多了一个查不到书的目录 | 以前 DB 事务失败不清理 | 已改成 `committed` defer 清理（ADR-53）。**若仍出现**，说明失败点发生在 `bookID` 生成之前，或者进程被硬杀——`ListTrash` 会把这种目录显示成"原记录已删除" |
 
 ## 词库与生词本
 
