@@ -413,18 +413,22 @@ func BuildExportInput(bookID string) (epub.BuildInput, string, error) {
 		if e != nil {
 			continue
 		}
-		f, e := os.Open(p)
-		if e != nil {
-			continue
-		}
-		bAssets = append(bAssets, epub.BuildAsset{Href: a.Href, MediaType: a.MediaType, Content: f})
+		// The file is opened when the builder reaches it, not here: a book with
+		// hundreds of images would otherwise hold every handle at once.
+		bAssets = append(bAssets, epub.BuildAsset{
+			Href:      a.Href,
+			MediaType: a.MediaType,
+			Open:      func() (io.ReadCloser, error) { return os.Open(p) },
+		})
 		seen[a.Href] = true
 	}
 	if coverHref != "" && !seen[coverHref] && storage.ContentExists(bookID, coverHref) {
 		if p, e := storage.ContentPath(bookID, coverHref); e == nil {
-			if f, e := os.Open(p); e == nil {
-				bAssets = append(bAssets, epub.BuildAsset{Href: coverHref, MediaType: mime.GuessMediaType(coverHref), Content: f})
-			}
+			bAssets = append(bAssets, epub.BuildAsset{
+				Href:      coverHref,
+				MediaType: mime.GuessMediaType(coverHref),
+				Open:      func() (io.ReadCloser, error) { return os.Open(p) },
+			})
 		}
 	}
 

@@ -2,11 +2,14 @@ package library
 
 import (
 	"archive/zip"
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"epubmaker-desktop/internal/db"
 	"epubmaker-desktop/internal/storage"
 )
 
@@ -108,5 +111,62 @@ func TestExportToFileRefusesALockedShelf(t *testing.T) {
 	}
 	if _, err := os.Stat(dst); !os.IsNotExist(err) {
 		t.Error("the refused export still produced a file")
+	}
+}
+
+// The images travel with the book, opened one at a time. This is the end-to-end
+// shape of the lazy-asset change: if the closure captured the wrong path, or the
+// entry is written before the file opens, the archive is missing files that the
+// chapter references — an exported book that reads fine until you reach a figure.
+func TestExportCarriesTheBooksImages(t *testing.T) {
+	resetShelfState(t)
+	insertBookOnShelf(t, "b2", "带图的书", DefaultShelfID)
+	insertChapterRow(t, "b2", "c1", 0)
+	if err := storage.WriteContent("b2", "chc1.xhtml", []byte(
+		`<html><body><h1>第一章</h1><img src="../images/a.png"/></body></html>`)); err != nil {
+		t.Fatalf("write chapter: %v", err)
+	}
+	if err := storage.WriteContent("b2", "images/a.png", []byte("fake png bytes")); err != nil {
+		t.Fatalf("write asset: %v", err)
+	}
+	d, err := db.Open()
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	if _, err := d.Exec(
+		`INSERT INTO assets (id, book_id, href, media_type, size) VALUES (?,?,?,?,?)`,
+		"as-a", "b2", "images/a.png", "image/png", 14); err != nil {
+		t.Fatalf("insert asset row: %v", err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "out.epub")
+	if err := ExportBookToFile("b2", dst); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("the export is not a readable zip: %v", err)
+	}
+	found := false
+	for _, f := range zr.File {
+		if f.Name == "images/a.png" {
+			found = true
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatalf("open entry: %v", err)
+			}
+			body, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil || string(body) != "fake png bytes" {
+				t.Errorf("image content = %q (err %v)", body, err)
+			}
+		}
+	}
+	if !found {
+		t.Error("the exported archive does not contain images/a.png")
 	}
 }

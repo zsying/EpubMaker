@@ -1,6 +1,7 @@
 package epub
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/base64"
 	"errors"
@@ -77,7 +78,11 @@ func sampleInput() BuildInput {
 			},
 		},
 		Assets: []BuildAsset{
-			{Href: "images/cover.png", MediaType: "image/png", Content: bytes.NewReader(minimalPNG)},
+			{
+				Href:      "images/cover.png",
+				MediaType: "image/png",
+				Open:      func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(minimalPNG)), nil },
+			},
 		},
 	}
 }
@@ -103,42 +108,100 @@ func TestBuildEpubReportsACentralDirectoryFailure(t *testing.T) {
 	}
 }
 
-// Assets arrive already opened by the caller, so every one of them must be
-// closed even when the copy in the middle fails. Leaking *os.File keeps the
-// book directory locked on Windows: the reader shows "file in use" until the
-// process exits, and a second export fails the same way.
-func TestBuildEpubClosesEveryAssetEvenOnFailure(t *testing.T) {
-	closed := 0
-	boom := errors.New("read error")
-	in := sampleInput()
-	in.Assets = []BuildAsset{
-		{Href: "images/a.png", MediaType: "image/png", Content: &trackedReader{r: bytes.NewReader(minimalPNG), closed: &closed}},
-		{Href: "images/b.png", MediaType: "image/png", Content: &trackedReader{r: iotestFail{}, closed: &closed}},
-		{Href: "images/c.png", MediaType: "image/png", Content: &trackedReader{r: bytes.NewReader(minimalPNG), closed: &closed}},
-	}
+// trackedAsset is one asset whose open/close counts are visible to the test.
+type trackedAsset struct {
+	href     string
+	opens    int
+	closes   int
+	data     []byte
+	openErr  error
+	readFail bool
+}
 
-	err := BuildEpub(in, io.Discard)
-	if err == nil {
-		t.Fatalf("the failing reader should have surfaced; boom=%v", boom)
-	}
-	if closed != len(in.Assets) {
-		t.Errorf("closed %d of %d assets; the rest leak a file handle", closed, len(in.Assets))
+func (t *trackedAsset) build() BuildAsset {
+	return BuildAsset{
+		Href:      t.href,
+		MediaType: "image/png",
+		Open: func() (io.ReadCloser, error) {
+			t.opens++
+			if t.openErr != nil {
+				return nil, t.openErr
+			}
+			var r io.Reader = bytes.NewReader(t.data)
+			if t.readFail {
+				r = iotestFail{}
+			}
+			return &trackedReader{r: r, closed: &t.closes}, nil
+		},
 	}
 }
 
-// On the happy path the closers must still run — the caller hands ownership
-// over and never sees the readers again.
-func TestBuildEpubClosesAssetsOnSuccess(t *testing.T) {
-	closed := 0
+// The caller no longer opens the files, so the builder owns every handle it
+// takes: each one is closed, on the happy path and on a failure alike. A leaked
+// *os.File keeps the book directory locked on Windows until the process exits.
+func TestBuildEpubClosesWhatItOpens(t *testing.T) {
+	a, b := &trackedAsset{href: "images/a.png", data: minimalPNG}, &trackedAsset{href: "images/b.png", data: minimalPNG}
 	in := sampleInput()
-	in.Assets = []BuildAsset{
-		{Href: "images/a.png", MediaType: "image/png", Content: &trackedReader{r: bytes.NewReader(minimalPNG), closed: &closed}},
-	}
+	in.Assets = []BuildAsset{a.build(), b.build()}
+
 	if err := BuildEpub(in, io.Discard); err != nil {
-		t.Fatal(err)
+		t.Fatalf("build: %v", err)
 	}
-	if closed != 1 {
-		t.Errorf("closed = %d, want 1", closed)
+	for _, asset := range []*trackedAsset{a, b} {
+		if asset.opens != 1 || asset.closes != 1 {
+			t.Errorf("%s: opened %d, closed %d, want 1 and 1", asset.href, asset.opens, asset.closes)
+		}
+	}
+}
+
+// One at a time is the point: a book with hundreds of images used to hold every
+// handle at once. When a copy fails, the asset that failed is closed and the
+// ones after it are never opened at all.
+func TestBuildEpubStreamsOneAssetAtATime(t *testing.T) {
+	a := &trackedAsset{href: "images/a.png", data: minimalPNG}
+	b := &trackedAsset{href: "images/b.png", readFail: true}
+	c := &trackedAsset{href: "images/c.png", data: minimalPNG}
+	in := sampleInput()
+	in.Assets = []BuildAsset{a.build(), b.build(), c.build()}
+
+	if err := BuildEpub(in, io.Discard); err == nil {
+		t.Fatal("a failing read should surface as an export error")
+	}
+	if a.closes != 1 || b.closes != 1 {
+		t.Errorf("a closed %d, b closed %d; the handles taken so far must be released", a.closes, b.closes)
+	}
+	if c.opens != 0 {
+		t.Errorf("the asset after the failure was opened %d times", c.opens)
+	}
+}
+
+// A file that cannot be opened is skipped, not fatal: the reader shows a book
+// with one missing image far more readily than it shows an export that refuses
+// to run. Nothing was written for it, so the archive is still well-formed.
+func TestBuildEpubSkipsAnAssetItCannotOpen(t *testing.T) {
+	a := &trackedAsset{href: "images/a.png", data: minimalPNG}
+	gone := &trackedAsset{href: "images/gone.png", openErr: errors.New("no such file")}
+	c := &trackedAsset{href: "images/c.png", data: minimalPNG}
+	in := sampleInput()
+	in.Assets = []BuildAsset{a.build(), gone.build(), c.build()}
+
+	var buf bytes.Buffer
+	if err := BuildEpub(in, &buf); err != nil {
+		t.Fatalf("an unopenable asset failed the whole export: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("the archive is not readable: %v", err)
+	}
+	names := map[string]bool{}
+	for _, f := range zr.File {
+		names[f.Name] = true
+	}
+	if names["images/gone.png"] {
+		t.Error("an entry was written for the asset that could not be opened")
+	}
+	if !names["images/a.png"] || !names["images/c.png"] {
+		t.Errorf("the other assets are missing: %v", names)
 	}
 }
 
