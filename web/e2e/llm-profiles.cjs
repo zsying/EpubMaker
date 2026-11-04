@@ -49,6 +49,8 @@ function mock(fx) {
       keySet: !!(a && a.keySet),
       keyHint: a ? a.keyHint : '',
       configured: !!(a && a.baseUrl && a.model),
+      contextLength: a ? a.contextLength || 0 : 0,
+      contextLengthDefault: 8192,
       presets: fx.presets,
       profiles: st.profiles.map((p) => ({ ...p })),
       activeId: st.activeId,
@@ -63,8 +65,8 @@ function mock(fx) {
   };
   const backend = {
     GetAIConfig: async () => view(),
-    AISaveProfile: async (id, name, baseUrl, apiKey, model) => {
-      st.save.push({ id, name, baseUrl, apiKey, model });
+    AISaveProfile: async (id, name, baseUrl, apiKey, model, contextLength) => {
+      st.save.push({ id, name, baseUrl, apiKey, model, contextLength });
       if (!/^https?:\/\//.test(baseUrl)) throw new Error('接口地址必须以 http:// 或 https:// 开头');
       if (!model) throw new Error('请填写模型名称');
       const row = {
@@ -72,6 +74,7 @@ function mock(fx) {
         name: name || nameFor(baseUrl),
         baseUrl,
         model,
+        contextLength,
         keySet: apiKey ? true : !!(id && (st.profiles.find((p) => p.id === id) || {}).keySet),
         keyHint: apiKey ? '…' + apiKey.slice(-4) : (st.profiles.find((p) => p.id === id) || {}).keyHint || '',
       };
@@ -97,8 +100,8 @@ function mock(fx) {
       st.activeId = id;
       return true;
     },
-    AITestProfile: async (id, baseUrl, apiKey, model) => {
-      st.test.push({ id, baseUrl, apiKey, model });
+    AITestProfile: async (id, baseUrl, apiKey, model, contextLength) => {
+      st.test.push({ id, baseUrl, apiKey, model, contextLength });
       if (!model) return { ok: false, error: '请填写模型名称' };
       return { ok: true, reply: '连接正常' };
     },
@@ -122,14 +125,14 @@ function check(name, ok, detail = '') {
 const PRESETS = [
   { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
   { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  { name: 'Ollama（本地）', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b', note: '本地运行，密钥可留空' },
+  { name: 'Ollama（本地）', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b', note: '本地运行，密钥可留空', contextLength: 4096 },
 ];
 
 const TWO = {
   activeId: 'p1',
   presets: PRESETS,
   profiles: [
-    { id: 'p1', name: '便宜', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', keySet: true, keyHint: '…9f2a' },
+    { id: 'p1', name: '便宜', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', keySet: true, keyHint: '…9f2a', contextLength: 4096 },
     { id: 'p2', name: '准的', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o', keySet: true, keyHint: '…77c1' },
     { id: 'p3', name: '本机', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b', keySet: false, keyHint: '' },
   ],
@@ -246,6 +249,7 @@ const rows = (p) =>
       name: inputs[0].value,
       baseUrl: inputs[1].value,
       model: inputs[2].value,
+      contextValue: inputs[3].value,
       keyValue: key ? key.value : null,
       keyLabel: labels.find((l) => l.includes('API 密钥')) || '',
     };
@@ -256,6 +260,7 @@ const rows = (p) =>
     d.name === '便宜' && d.baseUrl === 'https://api.deepseek.com/v1' && d.model === 'deepseek-chat',
     JSON.stringify([d.name, d.baseUrl, d.model]),
   );
+  check('and the profile window is in the new field', d.contextValue === '4096', d.contextValue);
   check(
     'and an empty key field that says what is stored',
     d.keyValue === '' && d.keyLabel.includes('…9f2a'),
@@ -275,6 +280,8 @@ const rows = (p) =>
     st.save.length === 1 && st.save[0].apiKey === '' && st.save[0].model === 'deepseek-reasoner',
     JSON.stringify(st.save),
   );
+  check('a model-only save keeps the window it did not touch',
+    st.save[0].contextLength === 4096, String(st.save[0].contextLength));
   check('and the dialog closes', st.dialog === 0);
   r = await rows(p);
   check('the new model shows on the row', r[0].sub.includes('deepseek-reasoner'), r[0].sub);
@@ -396,6 +403,33 @@ const rows = (p) =>
   });
   check('an empty card says there is nothing yet', empty.hint.includes('还没有接口配置'), empty.hint);
   check('and still offers 新增配置', empty.add && empty.rows === 0);
+
+  /* ---------- 10. the window field (P2) ---------- */
+  await p.locator('.ai-set-actions button', { hasText: '新增配置' }).tap();
+  await p.waitForSelector('.llm-dialog');
+  const ctxField = p.locator('.llm-dialog input[aria-label="上下文长度（tokens）"]');
+  check('the window field starts blank', (await ctxField.inputValue()) === '');
+  // By value: the Ollama option's label also carries its note, so a label
+  // match on just the name would never find it.
+  await p.locator('.llm-dialog select').selectOption({
+    value: 'http://localhost:11434/v1|qwen2.5:7b',
+  });
+  await p.waitForTimeout(200);
+  check('the Ollama preset fills its documented 4096 window',
+    (await ctxField.inputValue()) === '4096', await ctxField.inputValue());
+  check('the hint says the value is not sent to the provider',
+    (await p.locator('.llm-dialog .ai-set-hint').textContent()).includes('不会下发给服务商'));
+  await ctxField.fill('2048');
+  await p.locator('.llm-dialog button', { hasText: '保存' }).tap();
+  await p.waitForTimeout(500);
+  const saved = await p.evaluate(() => window.__prof.save.slice(-1)[0]);
+  check('the typed window reaches the backend as a number',
+    saved && saved.contextLength === 2048, JSON.stringify(saved));
+  await p.locator('.ai-prof-row', { hasText: 'Ollama' }).locator('button', { hasText: '编辑' }).tap();
+  await p.waitForSelector('.llm-dialog');
+  check('and comes back when the row is edited',
+    (await p.locator('.llm-dialog input[aria-label="上下文长度（tokens）"]').inputValue()) === '2048');
+  await p.locator('.llm-dialog button', { hasText: '取消' }).tap();
 
   check('no page errors along the way', errs.length === 0, errs.join(' | '));
 

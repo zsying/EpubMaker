@@ -41,10 +41,11 @@ const filePerms = 0o600
 
 // Preset is an endpoint the settings page offers in its dropdown.
 type Preset struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"baseUrl"`
-	Model   string `json:"model"`
-	Note    string `json:"note,omitempty"`
+	Name          string `json:"name"`
+	BaseURL       string `json:"baseUrl"`
+	Model         string `json:"model"`
+	Note          string `json:"note,omitempty"`
+	ContextLength int    `json:"contextLength,omitempty"`
 }
 
 // Presets are the providers the app suggests. Anything OpenAI-compatible
@@ -53,10 +54,13 @@ func Presets() []Preset {
 	return []Preset{
 		{Name: "OpenAI", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
 		{Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
-		{Name: "Moonshot Kimi", BaseURL: "https://api.moonshot.cn/v1", Model: "moonshot-v1-8k"},
+		{Name: "Moonshot Kimi", BaseURL: "https://api.moonshot.cn/v1", Model: "moonshot-v1-8k", ContextLength: 8192},
 		{Name: "智谱 GLM", BaseURL: "https://open.bigmodel.cn/api/paas/v4", Model: "glm-4-flash"},
 		{Name: "阿里通义", BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", Model: "qwen-turbo"},
-		{Name: "Ollama（本地）", BaseURL: "http://localhost:11434/v1", Model: "qwen2.5:7b", Note: "本地运行，密钥可留空"},
+		// Ollama's own default num_ctx is 4096. The name says 8k for Kimi.
+		// Nothing is invented for the rest: a blank value means the app's
+		// conservative default, which every hosted model here supports.
+		{Name: "Ollama（本地）", BaseURL: "http://localhost:11434/v1", Model: "qwen2.5:7b", Note: "本地运行，密钥可留空", ContextLength: 4096},
 	}
 }
 
@@ -68,6 +72,10 @@ type Profile struct {
 	BaseURL string `json:"baseUrl"`
 	APIKey  string `json:"apiKey,omitempty"`
 	Model   string `json:"model"`
+	// ContextLength is the model's window in tokens, used on the client to
+	// trim chapter text and chat history and to cap one answer. Zero means
+	// ai.DefaultContextLength. It is NEVER sent to the provider: see budget.go.
+	ContextLength int `json:"contextLength,omitempty"`
 }
 
 // Store is the file's shape. ChatSystem sits beside the profiles rather than
@@ -129,6 +137,11 @@ type View struct {
 	// guide asks before it offers to send anything) instead of starting a call
 	// that can only fail with "not configured".
 	Configured bool `json:"configured"`
+	// ContextLength / ContextLengthDefault are the active profile's window
+	// and the value a blank form field resolves to, so the placeholder never
+	// hard-codes a number the backend may later change.
+	ContextLength        int `json:"contextLength"`
+	ContextLengthDefault int `json:"contextLengthDefault"`
 	// ChatSystem is the reader's standing prompt for hand-made conversations,
 	// empty when the default is in force. ChatSystemDefault is that default,
 	// sent along so the form can show it as the placeholder and the 恢复默认
@@ -139,12 +152,13 @@ type View struct {
 
 // ProfileView is one row of the settings list.
 type ProfileView struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	BaseURL string `json:"baseUrl"`
-	Model   string `json:"model"`
-	KeySet  bool   `json:"keySet"`
-	KeyHint string `json:"keyHint"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	BaseURL       string `json:"baseUrl"`
+	Model         string `json:"model"`
+	KeySet        bool   `json:"keySet"`
+	KeyHint       string `json:"keyHint"`
+	ContextLength int    `json:"contextLength"`
 }
 
 // DefaultChatSystem is the standing prompt for conversations the reader starts
@@ -222,6 +236,7 @@ func Load() (ai.Config, error) {
 		cfg.BaseURL = p.BaseURL
 		cfg.APIKey = p.APIKey
 		cfg.Model = p.Model
+		cfg.ContextLength = p.ContextLength
 	}
 	return cfg, nil
 }
@@ -253,6 +268,7 @@ func Save(cfg ai.Config) error {
 	}
 	p.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	p.Model = strings.TrimSpace(cfg.Model)
+	p.ContextLength = cfg.ContextLength
 	if p.Name == "" {
 		p.Name = nameFor(p.BaseURL)
 	}
@@ -274,7 +290,7 @@ func SaveProfile(p Profile) (Profile, error) {
 	p.BaseURL = strings.TrimSpace(p.BaseURL)
 	p.Model = strings.TrimSpace(p.Model)
 	p.APIKey = strings.TrimSpace(p.APIKey)
-	if err := Validate(ai.Config{BaseURL: p.BaseURL, Model: p.Model}); err != nil {
+	if err := Validate(ai.Config{BaseURL: p.BaseURL, Model: p.Model, ContextLength: p.ContextLength}); err != nil {
 		return Profile{}, err
 	}
 	if p.Name == "" {
@@ -372,22 +388,29 @@ func Validate(cfg ai.Config) error {
 	if strings.TrimSpace(cfg.Model) == "" {
 		return fmt.Errorf("请填写模型名称")
 	}
+	if cfg.ContextLength != 0 &&
+		(cfg.ContextLength < ai.MinContextLength || cfg.ContextLength > ai.MaxContextLength) {
+		return fmt.Errorf("上下文长度需在 %d-%d 之间，留空表示使用默认值",
+			ai.MinContextLength, ai.MaxContextLength)
+	}
 	return nil
 }
 
 // NewView builds the masked view for the settings page.
 func NewView(s Store) View {
 	v := View{
-		ActiveID:          s.ActiveID,
-		Presets:           Presets(),
-		ChatSystem:        strings.TrimSpace(s.ChatSystem),
-		ChatSystemDefault: DefaultChatSystem,
-		Profiles:          make([]ProfileView, 0, len(s.Profiles)),
+		ActiveID:             s.ActiveID,
+		Presets:              Presets(),
+		ChatSystem:           strings.TrimSpace(s.ChatSystem),
+		ChatSystemDefault:    DefaultChatSystem,
+		ContextLengthDefault: ai.DefaultContextLength,
+		Profiles:             make([]ProfileView, 0, len(s.Profiles)),
 	}
 	activeKey := ""
 	if p := s.Active(); p != nil {
 		v.BaseURL = p.BaseURL
 		v.Model = p.Model
+		v.ContextLength = p.ContextLength
 		v.Configured = (ai.Config{BaseURL: p.BaseURL, Model: p.Model}).Configured()
 		activeKey = p.APIKey
 	}
@@ -403,6 +426,7 @@ func ProfileViewOf(p Profile) ProfileView {
 	set, hint := mask(p.APIKey)
 	return ProfileView{
 		ID: p.ID, Name: p.Name, BaseURL: p.BaseURL, Model: p.Model, KeySet: set, KeyHint: hint,
+		ContextLength: p.ContextLength,
 	}
 }
 

@@ -17,8 +17,8 @@ import { toast, toastError } from '../toast';
  * A list rather than a form because a reader who has two providers was, until
  * now, re-typing three fields to move between them. Switching is the row tap
  * and nothing else: one call, no dialog, no save — the mark moves and the next
- * request uses the other provider. Editing is where a profile's four fields
- * live, so adding, renaming and deleting all happen in one place instead of
+ * request uses the other provider. Editing is where a profile's fields live,
+ * so adding, renaming and deleting all happen in one place instead of
  * scattering verbs across the rows.
  */
 
@@ -31,6 +31,8 @@ type Draft = {
   apiKey: string;
   keyHint: string;
   keySet: boolean;
+  /** Kept as a string so blank means "use the default", not "zero tokens". */
+  contextLength: string;
 };
 
 function draftOf(p: AIProfileView): Draft {
@@ -42,6 +44,7 @@ function draftOf(p: AIProfileView): Draft {
     apiKey: '',
     keyHint: p.keyHint,
     keySet: p.keySet,
+    contextLength: p.contextLength ? String(p.contextLength) : '',
   };
 }
 
@@ -53,6 +56,7 @@ const BLANK: Draft = {
   apiKey: '',
   keyHint: '',
   keySet: false,
+  contextLength: '',
 };
 
 /** Just the host, for the second line of a row: the full URL does not fit a
@@ -63,6 +67,16 @@ const BLANK: Draft = {
  *  form. */
 function hostOf(baseUrl: string): string {
   return baseUrl.replace(/^https?:\/\//, '').replace(/[:/].*$/, '') || baseUrl;
+}
+
+/** A blank field means the app's default. Anything that is not a plain
+ *  positive integer is passed through as -1 so the backend's validation
+ *  says what is wrong instead of the browser silently dropping the text. */
+function contextLengthOf(draft: Draft): number {
+  const raw = draft.contextLength.trim();
+  if (raw === '') return 0;
+  if (!/^\d+$/.test(raw)) return -1;
+  return Number.parseInt(raw, 10);
 }
 
 export default function AISettings() {
@@ -123,7 +137,13 @@ export default function AISettings() {
 
   function pickPreset(preset: AIPreset | undefined) {
     if (!draft || !preset) return;
-    setDraft({ ...draft, baseUrl: preset.baseUrl, model: preset.model });
+    setDraft({
+      ...draft,
+      baseUrl: preset.baseUrl,
+      model: preset.model,
+      // A preset only overrides the window when it actually knows one.
+      contextLength: preset.contextLength ? String(preset.contextLength) : draft.contextLength,
+    });
     setTestResult(null);
   }
 
@@ -137,6 +157,7 @@ export default function AISettings() {
         draft.baseUrl.trim(),
         draft.apiKey.trim(),
         draft.model.trim(),
+        contextLengthOf(draft),
       );
       if (res.ok) {
         setTestResult({ ok: true, msg: `连接成功${res.reply ? `：${res.reply}` : ''}` });
@@ -161,6 +182,7 @@ export default function AISettings() {
         draft.baseUrl.trim(),
         draft.apiKey.trim(),
         draft.model.trim(),
+        contextLengthOf(draft),
       );
       await load();
       close();
@@ -321,6 +343,29 @@ export default function AISettings() {
                   setTestResult(null);
                 }}
               />
+            </div>
+
+            <div className="field">
+              <label>上下文长度（tokens）</label>
+              <input
+                className="input"
+                type="text"
+                inputMode="numeric"
+                placeholder="留空使用默认值"
+                value={draft.contextLength}
+                autoComplete="off"
+                aria-label="上下文长度（tokens）"
+                onChange={(e) => setDraft({ ...draft, contextLength: e.target.value })}
+              />
+              <small className="ai-set-hint">
+                该模型一次能处理多少 tokens。App 只用它裁剪导读正文与对话历史、限制回答长度，
+                <b>不会下发给服务商</b>，请填服务端的实际值。
+                {view?.contextLengthDefault
+                  ? `留空按 ${view.contextLengthDefault} 处理。`
+                  : '留空使用默认值。'}
+                Ollama 默认 4096，要变大需在其服务端设置 OLLAMA_CONTEXT_LENGTH 或 Modelfile 的
+                num_ctx 并重启；本地与内网地址的超时放宽到 120 秒。
+              </small>
             </div>
 
             <div className="field">

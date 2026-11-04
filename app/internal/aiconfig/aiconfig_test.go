@@ -471,3 +471,112 @@ func TestViewListsEveryProfile(t *testing.T) {
 		t.Error("configured = false, want true with an address and a model")
 	}
 }
+
+/* --------------------------- context length (P2) --------------------------- */
+
+// The window is a per-profile fact, not a global one: a reader keeps a 4K
+// Ollama for the train and a 128K hosted model at home, and switching must
+// carry the right budget with it.
+func TestContextLengthRoundTripsPerProfile(t *testing.T) {
+	reset(t)
+	small, err := SaveProfile(Profile{Name: "本地", BaseURL: "http://localhost:11434/v1", Model: "qwen2.5:3b", ContextLength: 4096})
+	if err != nil {
+		t.Fatalf("SaveProfile(small): %v", err)
+	}
+	large, err := SaveProfile(Profile{Name: "云端", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini", ContextLength: 131072})
+	if err != nil {
+		t.Fatalf("SaveProfile(large): %v", err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ContextLength != small.ContextLength || cfg.ContextWindow() != 4096 {
+		t.Errorf("active window = %d, want the first profile's 4096", cfg.ContextLength)
+	}
+	if err := Activate(large.ID); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	cfg, _ = Load()
+	if cfg.ContextWindow() != 131072 {
+		t.Errorf("window after switch = %d, want 131072", cfg.ContextWindow())
+	}
+
+	v := NewView(mustStore(t))
+	if v.ContextLengthDefault != ai.DefaultContextLength {
+		t.Errorf("default in view = %d, want %d", v.ContextLengthDefault, ai.DefaultContextLength)
+	}
+	if v.ContextLength != 131072 {
+		t.Errorf("active window in view = %d, want 131072", v.ContextLength)
+	}
+	for _, row := range v.Profiles {
+		if row.ID == small.ID && row.ContextLength != 4096 {
+			t.Errorf("small row = %+v, want 4096", row)
+		}
+	}
+}
+
+func mustStore(t *testing.T) Store {
+	t.Helper()
+	s, err := LoadStore()
+	if err != nil {
+		t.Fatalf("LoadStore: %v", err)
+	}
+	return s
+}
+
+// A typo in a number field must be a form error, not a silently clamped
+// budget that keeps failing at the provider with a 400.
+func TestContextLengthValidation(t *testing.T) {
+	for _, n := range []int{1, 512, ai.MaxContextLength + 1} {
+		if err := Validate(ai.Config{BaseURL: "https://x/v1", Model: "m", ContextLength: n}); err == nil {
+			t.Errorf("Validate(%d) accepted an out-of-range window", n)
+		}
+	}
+	for _, n := range []int{0, ai.MinContextLength, 4096, ai.MaxContextLength} {
+		if err := Validate(ai.Config{BaseURL: "https://x/v1", Model: "m", ContextLength: n}); err != nil {
+			t.Errorf("Validate(%d) = %v, want ok", n, err)
+		}
+	}
+	reset(t)
+	if _, err := SaveProfile(Profile{BaseURL: "https://x/v1", Model: "m", ContextLength: 100}); err == nil {
+		t.Error("SaveProfile accepted an out-of-range window")
+	}
+}
+
+// A file written before the field existed must still read: zero resolves to
+// the app's conservative default rather than to "no budget at all".
+func TestLegacyFileHasNoWindowAndUsesTheDefault(t *testing.T) {
+	reset(t)
+	legacy := []byte(`{"baseUrl":"https://api.deepseek.com/v1","apiKey":"sk-legacy","model":"deepseek-chat"}`)
+	if err := os.WriteFile(Path(), legacy, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ContextLength != 0 || cfg.ContextWindow() != ai.DefaultContextLength {
+		t.Errorf("legacy window = %d/%d, want 0/%d", cfg.ContextLength,
+			cfg.ContextWindow(), ai.DefaultContextLength)
+	}
+}
+
+// Presets only state a window when the model's own name or the provider's
+// documented default says it. Everything else stays blank rather than
+// guessing a number that could be stale.
+func TestPresetsCarryOnlyTheWindowsTheyKnow(t *testing.T) {
+	byName := map[string]int{}
+	for _, p := range Presets() {
+		byName[p.Name] = p.ContextLength
+	}
+	if byName["Ollama（本地）"] != 4096 {
+		t.Errorf("Ollama preset = %d, want 4096 (its documented default)", byName["Ollama（本地）"])
+	}
+	if byName["Moonshot Kimi"] != 8192 {
+		t.Errorf("Kimi preset = %d, want 8192 (moonshot-v1-8k)", byName["Moonshot Kimi"])
+	}
+	if byName["OpenAI"] != 0 {
+		t.Errorf("OpenAI preset = %d, want blank rather than a guessed number", byName["OpenAI"])
+	}
+}

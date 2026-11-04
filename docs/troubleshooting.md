@@ -74,3 +74,15 @@
 | 导入新词库后仍是旧数据 | 词库句柄被缓存 | 重新导入前必须 `closeDict()`，已内置在 `DictImportCSV` |
 
 其他与词库有关的设计原因见 `docs/decisions.md`。
+
+
+## AI（BYOK / 本地模型）
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `AI 请求失败：Post "…": context deadline exceeded` | **不是上下文窗口爆了**。`context` 是 Go 的请求超时（`context.Context`），当时所有请求统一 15 秒；本地模型冷启动加载权重就可能超过它。日志里 `ms: 15043` 与 15s 严丝合缝 | 已按地址分流：本地 / 内网 / `.local` 120s，云端 15s，错误也翻成「AI 请求超时」。仍慢就在电脑上 `ollama run <模型>` 预热，或换更小的模型；看 `ollama ps` 的 `PROCESSOR` 是不是 100% CPU |
+| 手机连 Ollama 报「上下文超限」/ 400 `maximum context length is 4096 tokens` | Ollama 服务端默认 `num_ctx=4096`，而 App 发出的正文 / 历史比它大。App 侧设置里的「上下文长度」**只用于裁剪，不下发**（`/v1/chat/completions` 没有这个字段，兼容层会忽略 `num_ctx`） | **两边都要设**：① App 的接口设置里把「上下文长度」填成服务端的实际值（Ollama 默认填 4096）；② 服务端设用户环境变量 `OLLAMA_CONTEXT_LENGTH=16384` 或 Modelfile `PARAMETER num_ctx 16384`，**完全退出并重启 Ollama**，用 `ollama ps` 的 `CONTEXT` 列确认。显存不够往 8192 退。详见 ADR-57 |
+| 设了 `OLLAMA_CONTEXT_LENGTH` 但 `ollama ps` 的 CONTEXT 还是 4096 | 只设了当前终端 / 进程的环境变量，或只关了窗口没退出托盘进程 | 设**用户级**环境变量并完全退出 Ollama 再启动；`ollama ps` 的 `CONTEXT` 是唯一判据 |
+| 设置页改了「上下文长度」，服务端行为没变 | 设计如此：这个数从不下发，只决定 App 少发多少正文、裁掉多少旧对话、`max_tokens` 给多大 | 要改服务端窗口去 Ollama 侧设；App 里的值只是让两边对上 |
+| 章节导读 / 长对话在本地小模型上失败，云端正常 | 旧实现固定发 6000 字正文、整条历史原样回放，且 `max_tokens=4096` 几乎占满 4K 窗口 | 已改为按窗口裁剪（导读 6000 字成本上限 + token 窗口上限双限；对话丢最旧的整对轮次，system 与最后一问保留）。日志里看 `裁剪对话历史` / `promptChars`；仍不行把「上下文长度」调小或调大服务端窗口 |
+| 提示「消息过长，超出当前配置的上下文长度」 | 连 system 提示词加这一问都放不进配置的窗口，继续发只会换来一个看不懂的 400 | 缩短消息，或把接口设置里的「上下文长度」改成模型实际值。该次提问与新建的空对话已回滚，直接重试即可 |

@@ -130,6 +130,9 @@ export interface AIPreset {
   model: string;
   /** e.g. "本地运行，密钥可留空" */
   note?: string;
+  /** Only set when the provider/model actually says it (Ollama's 4096,
+   *  moonshot-v1-8k). Anything else is left to the app's default. */
+  contextLength?: number;
 }
 
 /** One saved provider configuration — a row of the settings list. */
@@ -142,6 +145,9 @@ export interface AIProfileView {
   keySet: boolean;
   /** Last four characters of its key, e.g. "…9f2a". */
   keyHint: string;
+  /** This model's context window in tokens; 0 means the app default. It is a
+   *  client-side budget, never sent to the provider. */
+  contextLength: number;
 }
 
 /**
@@ -158,6 +164,9 @@ export interface AIConfigView {
   keyHint: string;
   /** Whether a call can be made at all (address + model filled in). */
   configured: boolean;
+  /** The active profile's window and the value a blank form field means. */
+  contextLength: number;
+  contextLengthDefault: number;
   presets: AIPreset[];
   /** Every saved configuration, in its own order. */
   profiles: AIProfileView[];
@@ -1123,9 +1132,15 @@ export const api = {
 
   /** Creates (blank id) or updates one provider configuration, returning the
    *  stored row. A blank key keeps the stored one; a blank name resolves to the
-   *  provider's name. */
-  aiSaveProfile: (id: string, name: string, baseUrl: string, apiKey: string, model: string) =>
-    call<AIProfileView>('AISaveProfile', id, name, baseUrl, apiKey, model),
+   *  provider's name. contextLength 0 means the app's default window. */
+  aiSaveProfile: (
+    id: string,
+    name: string,
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    contextLength: number,
+  ) => call<AIProfileView>('AISaveProfile', id, name, baseUrl, apiKey, model, contextLength),
 
   /** Removes one configuration; the active role moves to whatever is left. */
   aiDeleteProfile: (id: string) => call<boolean>('AIDeleteProfile', id),
@@ -1136,13 +1151,20 @@ export const api = {
   /** One tiny real call against the values in the form, so a key can be
    *  tested before it is saved. A blank key falls back to that profile's
    *  stored one. Reports, never throws. */
-  aiTestProfile: (id: string, baseUrl: string, apiKey: string, model: string) =>
+  aiTestProfile: (
+    id: string,
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    contextLength: number,
+  ) =>
     call<{ ok: boolean; reply?: string; error?: string }>(
       'AITestProfile',
       id,
       baseUrl,
       apiKey,
       model,
+      contextLength,
     ),
 
   /** Stores the standing prompt for hand-made chats. A blank text restores

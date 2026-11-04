@@ -6087,6 +6087,21 @@ html[data-app-theme='midnight'] .turn-veil-band {
   color: var(--text-2);
   opacity: 0.75;
 }
+/* The window field needs its explanation right under it: it is the one
+   number the app uses but does NOT send, and a reader who sets it to a value
+   the server does not have will keep getting 400s from the provider. */
+.ai-set-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+  opacity: 0.85;
+}
+.ai-set-hint b {
+  font-weight: 600;
+  color: var(--text);
+}
 
 /* One saved provider per row: the tap target is "use this one", the 编辑
    button beside it is the only way into the four fields. Splitting the verbs
