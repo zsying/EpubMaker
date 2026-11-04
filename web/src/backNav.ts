@@ -201,6 +201,14 @@ export function installBackGuard() {
   // sentinel, and the guard below turns that pop into "close the newest
   // overlay" while hiding it from the router. Two paths would drift.
   (window as unknown as { __wailsBack?: () => boolean }).__wailsBack = () => {
+    // An open overlay owns a sentinel entry above the page entry, and popping
+    // it closes that overlay. That is a real step back even at the root of the
+    // router stack (the shelf), where the idx test below would answer "nothing
+    // is behind me" and the host would leave the app with a sheet on screen.
+    if (liveSentinel()) {
+      history.back();
+      return true;
+    }
     const st = history.state as { idx?: number } | null;
     const idx = typeof st?.idx === 'number' ? st.idx : -1;
     // React-router's idx is the number of entries it pushed above the root, so

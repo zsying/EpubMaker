@@ -199,6 +199,12 @@ export default function Library() {
   useBackClose(shelfSheet, () => setShelfSheet(false));
   useBackClose(!!shelfMenu, () => setShelfMenu(null));
   useBackClose(!!shelfDialog, () => closeShelfDialog(shelfDialog));
+  // Selection mode is a screen state, not a sheet, but a back gesture must end
+  // it before it ends the app: the shelf is the root page, so without a layer
+  // of its own the swipe leaves EpubMaker mid-selection with the action bar
+  // full of books the reader was about to move. It sits BELOW the move sheet on
+  // purpose — that sheet belongs to the selection and closes first.
+  useBackClose(!!selection, () => setSelection(null));
   useBackClose(moveOpen, () => setMoveOpen(false));
   useBackClose(!!unlockTarget, () => setUnlockTarget(null));
   // Shelf progress badges (bookId -> 0..1), refreshed with the shelf.

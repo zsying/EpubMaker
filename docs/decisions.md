@@ -1092,10 +1092,18 @@ walks the navigation stack」，那是**假设**，不是事实。
 - **原生不再自己判断**：`onBackPressed` 调
   `webView.evaluateJavascript("window.__wailsBack()")`，页面返回 `true` 表示它已经退了一层，
   `false` 才交给「再按一次退出」。`canGoBack()` 完全不用。
-- **页面侧的 `__wailsBack`**（`backNav.ts` 里随 `installBackGuard` 注册）：`history.state.idx > 0`
-  就 `history.back()` 并返回 true（react-router 的 idx = 它压在根之上的条目数，正是「后面还有页」）；
-  取不到 idx 时退回 `history.length > 1`。**它不自己关浮层**：`history.back()` 会弹掉 sentinel，
-  现有的 popstate guard 把那次 pop 变成「关最上层浮层」并对 router 隐身——两条路径会漂移。
+- **页面侧的 `__wailsBack`**（`backNav.ts` 里随 `installBackGuard` 注册）：**先看 sentinel**——它
+  压在主条目之上就 `history.back()` 并返回 true（这一 pop 会被 guard 变成「关最上层浮层」）；
+  没有 sentinel 才轮到 `history.state.idx > 0`（react-router 的 idx = 它压在根之上的条目数，正是
+  「后面还有页」）；取不到 idx 时退回 `history.length > 1`。**它不自己关浮层**：`history.back()` 会
+  弹掉 sentinel，现有的 popstate guard 把那次 pop 变成「关最上层浮层」并对 router 隐身——两条路径会
+  漂移。
+  > 哨兵这一条是 2026-11-04 补的，原版只查 `idx`。书架是**根页**（`idx = 0`），所以书架上一旦有
+  > 弹层或选中态，`idx > 0` 恒假 → 原生直接弹「再按一次退出」，浮层根本没机会关。用户报的是
+  > 「多选书籍时手势取消，退出的是 app 而不是多选」。**多选也因此注册成一层**
+  > （`Library.tsx` 的 `useBackClose(!!selection, …)`）：它是屏幕状态不是弹层，但返回手势必须先退它。
+  > 否定方案：在 Java 里把 `history.length` 也算进 canGoBack——`history.back()` 不会缩短
+  > length，这个数字一旦长大就再也不回落，等于「永远能返回」，第二次按压退不掉 app。
 - **层级本身挪进 URL**：`/opds` 的浏览位置写成 `?src=<源URL>&at=<目录URL>&q=<搜索词>`，每进一层就是
   一条真实历史条目。原来用 React state 的 `stack` 数组，系统返回根本不认（它只会 pop 路由），
   这才是「一次手势直接回首页」的直接原因。翻页用 `replace`（同级），搜索 push（可返回原处），
