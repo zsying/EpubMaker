@@ -138,6 +138,13 @@ export default function Opds() {
    * opening it does not fetch the same page twice. Keyed by its URL. */
   const prefetched = useRef<{ at: string; feed: OpdsFeed } | null>(null);
 
+  /** Set when the reader asked for a different page of the same catalog. The
+   * new list replaces the old one, so the viewport has to go with it: landing
+   * halfway down a page nobody has seen reads as "the button did nothing".
+   * A ref, not state — decided before the fetch, read once after it. Back does
+   * not set it: returning to a level keeps the place you left. */
+  const startAtTop = useRef(false);
+
   useEffect(() => {
     void (async () => {
       try {
@@ -208,6 +215,16 @@ export default function Opds() {
     // would re-fetch whenever the custom list is re-read.
   }, [source, at, q]);
 
+  // The list just changed under the reader's finger: put them at its first row.
+  // Runs after the commit, so the new rows are already laid out and `.main`
+  // has its final height. The scroll container is <main>, outside this
+  // component's tree — the page itself does not scroll.
+  useEffect(() => {
+    if (!feed || !startAtTop.current) return;
+    startAtTop.current = false;
+    document.querySelector('.main')?.scrollTo({ top: 0, behavior: 'auto' });
+  }, [feed]);
+
   // The search box follows the URL, so coming back from a book lands on the
   // query that produced it. Typing does not touch the URL, so this never
   // fights the keyboard.
@@ -229,6 +246,7 @@ export default function Opds() {
 
   function stepInto(e: OpdsEntry) {
     if (!e.navHref || !source) return;
+    startAtTop.current = true;
     nav(pageURL(e.navHref), { state: { opsDepth: opsDepth() + 1 } });
   }
 
@@ -239,13 +257,16 @@ export default function Opds() {
       return;
     }
     const p = new URLSearchParams({ src: srcURL, q: typed });
+    startAtTop.current = true;
     nav(`/opds?${p.toString()}`, { state: { opsDepth: opsDepth() + 1 } });
   }
 
   /** Paging is a sibling, not a level: it replaces, so ten pages do not become
-   * ten presses to get back. */
+   * ten presses to get back. The page it lands on also begins where a page
+   * begins — same rule as stepping into a level. */
   function nextPage() {
     if (!source || !feed?.next) return;
+    startAtTop.current = true;
     nav(pageURL(feed.next), { replace: true, state: window.history.state?.usr ?? null });
   }
 
