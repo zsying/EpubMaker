@@ -938,6 +938,42 @@ func CreateChapter(bookID string, opts ChapterCreateOpts) (*ChapterDTO, error) {
 	return nil, nil
 }
 
+// deleteChapterRow removes one chapter row and closes the gap in idx. It takes
+// the connection rather than opening a transaction of its own, so a merge can
+// delete its sources inside the transaction that also records the merged body.
+func deleteChapterRow(d *sql.DB, bookID, chapterID string) error {
+	if _, e := d.Exec(`DELETE FROM chapters WHERE id = ?`, chapterID); e != nil {
+		return e
+	}
+	rest, e := d.Query(`SELECT id FROM chapters WHERE book_id = ? ORDER BY idx ASC`, bookID)
+	if e != nil {
+		return e
+	}
+	defer rest.Close()
+	ids := []string{}
+	for rest.Next() {
+		var rid string
+		if e := rest.Scan(&rid); e != nil {
+			return e
+		}
+		ids = append(ids, rid)
+	}
+	if e := rest.Err(); e != nil {
+		return e
+	}
+	st, e := d.Prepare(`UPDATE chapters SET idx = ? WHERE id = ?`)
+	if e != nil {
+		return e
+	}
+	defer st.Close()
+	for i, rid := range ids {
+		if _, e := st.Exec(i, rid); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
 func DeleteChapter(bookID, chapterID string) (bool, error) {
 	ch, err := GetChapterRow(bookID, chapterID)
 	if err != nil {
@@ -947,34 +983,11 @@ func DeleteChapter(bookID, chapterID string) (bool, error) {
 		return false, nil
 	}
 	if e := db.Tx(func() error {
-		d, _ := db.Open()
-		if _, e := d.Exec(`DELETE FROM chapters WHERE id = ?`, chapterID); e != nil {
-			return e
-		}
-		rest, e := d.Query(`SELECT id FROM chapters WHERE book_id = ? ORDER BY idx ASC`, bookID)
+		d, e := db.Open()
 		if e != nil {
 			return e
 		}
-		defer rest.Close()
-		ids := []string{}
-		for rest.Next() {
-			var rid string
-			if e := rest.Scan(&rid); e != nil {
-				return e
-			}
-			ids = append(ids, rid)
-		}
-		st, e := d.Prepare(`UPDATE chapters SET idx = ? WHERE id = ?`)
-		if e != nil {
-			return e
-		}
-		defer st.Close()
-		for i, rid := range ids {
-			if _, e := st.Exec(i, rid); e != nil {
-				return e
-			}
-		}
-		return nil
+		return deleteChapterRow(d, bookID, chapterID)
 	}); e != nil {
 		return false, e
 	}
@@ -1047,13 +1060,22 @@ func MergeChapters(bookID, targetID string, sourceIDs []string) ([]ChapterDTO, e
 	// Every part is read before anything is written. A source that disappears
 	// between the listing and the read must fail the merge: skipping it wrote a
 	// short target and then deleted that source, losing the text for good.
-	merged := ""
-	if t, err := GetChapterSource(bookID, targetID); err != nil {
-		return nil, err
-	} else if t != nil {
-		merged = t.HTML
+	//
+	// The parts are rebased on the way in. Resource URLs and cross-document
+	// links inside a source are relative to that source's own file, so pasting
+	// the body into the target document left every image in the appended half
+	// pointing at a path that does not exist from there — 5 of 65 books in a
+	// real library keep their chapters in more than one directory.
+	doc, err := storage.ReadContentText(bookID, target.Href)
+	if err != nil {
+		return nil, fmt.Errorf("读取章节「%s」失败: %w", target.Title, err)
 	}
-	for _, s := range sources {
+	merged := strings.TrimSpace(html.ExtractBody(doc))
+	taken := map[string]bool{}
+	for _, id := range html.IDs(merged) {
+		taken[id] = true
+	}
+	for i, s := range sources {
 		part, err := GetChapterSource(bookID, s.ID)
 		if err != nil {
 			return nil, err
@@ -1061,15 +1083,40 @@ func MergeChapters(bookID, targetID string, sourceIDs []string) ([]ChapterDTO, e
 		if part == nil {
 			return nil, fmt.Errorf("章节「%s」已不存在", s.Title)
 		}
-		merged += "\n<hr class=\"epubmaker-merge\"/>\n" + part.HTML
+		body := html.RenameIds(part.HTML, taken, fmt.Sprintf("m%d_", i+1))
+		body = html.RebaseDocLinks(body, s.Href, target.Href)
+		body = html.RebaseResourceUrls(body, s.Href, target.Href)
+		merged += "\n<hr class=\"epubmaker-merge\"/>\n" + body
 	}
-	if _, err := UpdateChapter(bookID, targetID, ChapterPatch{HTML: &merged}); err != nil {
+
+	// The body is written first, then the rows go in one transaction. The
+	// other order loses the sources outright if the disk refuses the write;
+	// deleting a row at a time left a book whose chapters were half merged.
+	// A failed transaction puts the original body back, because text that no
+	// row points at any more is damage the reader cannot see.
+	next := html.ReplaceBody(doc, merged)
+	if err := storage.WriteContent(bookID, target.Href, []byte(next)); err != nil {
 		return nil, err
 	}
-	for _, s := range sources {
-		if _, err := DeleteChapter(bookID, s.ID); err != nil {
-			return nil, err
+	if err := db.Tx(func() error {
+		d, e := db.Open()
+		if e != nil {
+			return e
 		}
+		if _, e := d.Exec(`UPDATE chapters SET updated_at = ? WHERE id = ?`, nowIso(), targetID); e != nil {
+			return e
+		}
+		for _, s := range sources {
+			if e := deleteChapterRow(d, bookID, s.ID); e != nil {
+				return e
+			}
+		}
+		return touchBook(bookID)
+	}); err != nil {
+		if rerr := storage.WriteContent(bookID, target.Href, []byte(doc)); rerr != nil {
+			return nil, fmt.Errorf("%w（且无法回滚正文: %v）", err, rerr)
+		}
+		return nil, err
 	}
 	return ListChapters(bookID)
 }

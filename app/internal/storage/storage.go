@@ -48,15 +48,60 @@ func ContentPath(bookID, href string) (string, error) {
 }
 
 // WriteContent writes (creating parent dirs) a content file.
+//
+// The write goes to a sibling temp file and is then renamed over the target,
+// because chapter bodies are rewritten in place by editing, merging and
+// splitting. os.WriteFile truncates first, so a full disk or a killed process
+// in the middle of one left a chapter that simply stops mid-sentence, with
+// nothing left to recover from — and a merge that failed halfway had already
+// destroyed the target it was about to append to.
+//
+// No fsync: this protects against a failed write or a killed process, not
+// against power loss. Sync per file would also be paid by import, which writes
+// every chapter and asset of a book.
 func WriteContent(bookID, href string, data []byte) error {
 	p, err := ContentPath(bookID, href)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(p, data, 0o644)
+	tmp, err := os.CreateTemp(dir, ".write-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(name, 0o644)
+	}
+	if err == nil {
+		if rerr := os.Rename(name, p); rerr == nil {
+			return nil
+		} else if werr := os.WriteFile(p, data, 0o644); werr != nil {
+			// Neither path worked. Report the rename: that is the one that
+			// says what the filesystem refused.
+			_ = os.Remove(name)
+			return rerr
+		}
+	}
+	if err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	// The rename failed but writing through succeeded: a save is not atomic
+	// this once, which beats not saving at all. Windows refuses to replace a
+	// file another handle has open — Go opens with FILE_SHARE_READ|WRITE and no
+	// FILE_SHARE_DELETE — and an antivirus scan does the same thing for a few
+	// milliseconds. Losing the atomic guarantee there is the lesser evil; a
+	// chapter that cannot be edited while something else reads it is not.
+	_ = os.Remove(name)
+	return nil
 }
 
 // ReadContent reads a content file.
