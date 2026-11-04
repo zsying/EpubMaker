@@ -2593,3 +2593,30 @@ devDependency 并重建 lock：这台机器上 `npm install` 要走网络，而�
 
 **证据。** `NODE_PATH=… node web/e2e/run.cjs mobile shelf-back opds-page-scroll doclink`：
 193 + 12 + 14 + 10 条全绿，runner 自己起的预览、跑完自己关；`grep -r "D:/tmp" web/e2e` 零命中。
+
+## ADR-55 CI 只跑"不需要眼睛"的那一半
+
+**问题。** 仓库没有 CI。`go test`、`tsc`、prettier、38 条浏览器门禁全靠"我记得跑"。机器在的时候
+这没问题；换机器、别人接手、或者只是某天赶时间，就没有第二道闸。
+
+**决定。** `.github/workflows/ci.yml`，两个 job：go 在 **windows-latest**，web 在 ubuntu。
+
+1. **Go job 用 Windows runner**，不是为了跑 Windows 特有的东西，而是 `go build ./...` 里有 Wails：
+   在 Linux 上要先装 GTK/WebKitGTK 头文件才编得过那个依赖。项目本身也是 Windows-first
+   （`run.ps1`、WebView2、安卓壳），在真正的目标平台上验证比在容器里更像真实。步骤：
+   `go build ./...` → `go vet ./...` → `go test ./...` → `gofmt -l` 必须为空。
+2. **Web job**：`npm ci` → `tsc --noEmit` → `prettier --check web` → **每个门禁 `node --check`**。
+   最后这条是新的：门禁不进 CI（要显示器、要装 Chromium、十几分钟），但**语法坏掉的门禁比没有门禁
+   更糟**——它会在你最需要它的那天才失败，而这只要几秒。
+3. **门禁与真机不进 CI**，理由见 ADR-54。CI 的定位是"便宜的那一半"：能不能编译、类型对不对、
+   格式乱没乱、脚本还能不能解析。
+
+**取舍。** `web/e2e/` 加进 `.prettierignore`：14 k 行一次性重排会把真正的改动淹掉，而本文件上方
+的约定本来就是"只格式化 `web/src`"。`GOTOOLCHAIN=auto` 让 `go.mod` 的 `toolchain go1.27.0` 决定
+runner 拉哪一版 Go，避免 `go` 指令与工具链在版本上半路对不上。
+
+**未验证的部分（如实记）。** 这个 workflow 没有在本机跑过——没有远端，也没有能起 Windows 容器的
+环境。它按 Actions 的语义写（`go-version-file`、`cache-dependency-path`、Windows runner 的默认
+shell 是 PowerShell），其中每条命令都在本机单独跑过并全绿（`go build/vet/test`、`gofmt -l`、
+`tsc --noEmit`、`prettier --check web`、循环 `node --check`）。**第一次 push 才是它真正的第一次
+运行**；如果它红了，先看的是 workflow 而不是代码。

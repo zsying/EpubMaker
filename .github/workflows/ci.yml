@@ -1,0 +1,80 @@
+name: CI
+
+# The cheap half of the gates: everything that does not need a browser or a
+# phone. The browser gates (web/e2e) run locally via `npm run test:e2e` — in CI
+# they would need a display, a Chromium download and ten minutes, for a project
+# whose owner runs them before every commit anyway.
+#
+# Windows runner on purpose: this app is Windows-first (Wails, WebView2, the
+# PowerShell build scripts), and the same `go build ./...` on Linux needs GTK and
+# WebKitGTK headers just to compile a dependency.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  go:
+    name: go build / vet / test
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: app/go.sum
+
+      # The toolchain directive in go.mod pins the exact Go release; GOTOOLCHAIN
+      # lets the runner fetch it instead of failing on a mismatch.
+      - name: Build, vet, test
+        env:
+          GOTOOLCHAIN: auto
+          GOPROXY: https://proxy.golang.org,direct
+        run: |
+          go build ./...
+          go vet ./...
+          go test ./...
+
+      - name: gofmt
+        run: |
+          $unformatted = gofmt -l .
+          if ($unformatted) {
+            Write-Error "not gofmt'd:`n$unformatted"
+            exit 1
+          }
+
+  web:
+    name: tsc / prettier / gates parse
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typecheck
+        working-directory: web
+        run: ../node_modules/.bin/tsc --noEmit
+
+      - name: Formatting
+        run: node_modules/.bin/prettier --check web
+
+      # The gates are not run here, but a gate that does not parse is worse than
+      # no gate: it fails at the moment you need it. This catches a merge
+      # accident or a half-finished edit in seconds.
+      - name: Gates parse
+        run: |
+          for f in web/e2e/*.cjs; do
+            node --check "$f" || exit 1
+          done

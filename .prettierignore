@@ -3,6 +3,9 @@
 node_modules/
 web/dist/
 web/node_modules/
+# Acceptance gates: one-shot scripts, written to read like the assertions they
+# are. Reformatting 14k lines would bury every real change in the file.
+web/e2e/
 dist/
 app/build/
 app/frontend/dist/

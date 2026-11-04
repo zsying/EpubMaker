@@ -219,7 +219,8 @@
   / `web` / `install`；各子命令做什么见 README）。它只做转发：`build` → `app/build-windows.ps1`，
   `dev` → `app/dev-windows.ps1`，`mobile` → `app/cmd/mobile/build-android.ps1`。
 - **提交前门禁**：改后端 `cd app && go build ./... && go vet ./... && go test ./...`；改前端
-  `cd web && npx tsc --noEmit`。改了前端还要 `cd web && npm run build && node ../scripts/sync-frontend-dist.js`
+  `cd web && npx tsc --noEmit`。CI 跑的是同一组外加 gofmt / prettier / 门禁语法检查
+  （`.github/workflows/ci.yml`），**它不能替代本地跑门禁**。改了前端还要 `cd web && npm run build && node ../scripts/sync-frontend-dist.js`
   才会进入二进制（`//go:embed all:frontend/dist`）——这个脚本按 `path.resolve('dist')` 找产物，
   **必须在 `web/` 下跑**，在仓库根直接跑会报 `frontend dist not found`。
 - **交互回归门禁在仓库里**：`web/e2e/*.cjs`，跑 `npm run test:e2e`（全部）或
