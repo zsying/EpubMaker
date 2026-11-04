@@ -81,6 +81,7 @@
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | `AI 请求失败：Post "…": context deadline exceeded` | **不是上下文窗口爆了**。`context` 是 Go 的请求超时（`context.Context`），当时所有请求统一 15 秒；本地模型冷启动加载权重就可能超过它。日志里 `ms: 15043` 与 15s 严丝合缝 | 已按地址分流：本地 / 内网 / `.local` 120s，云端 15s，错误也翻成「AI 请求超时」。仍慢就在电脑上 `ollama run <模型>` 预热，或换更小的模型；看 `ollama ps` 的 `PROCESSOR` 是不是 100% CPU |
+| 手机 `ping` 不通家里跑 Ollama 的电脑，以为服务连不上 | Windows 防火墙默认丢弃 ICMP，11434 的 TCP 照样通。2026-11-04 实测 `adb shell ping 192.168.1.155` 100% 丢包，同一台机的「测试连接」15.2 秒成功 | 判断可达性用真正的 HTTP：App 里的「测试连接」，或 `curl http://<ip>:11434/v1/models`。`ping` 的结果不作数 |
 | 手机连 Ollama 报「上下文超限」/ 400 `maximum context length is 4096 tokens` | Ollama 服务端默认 `num_ctx=4096`，而 App 发出的正文 / 历史比它大。App 侧设置里的「上下文长度」**只用于裁剪，不下发**（`/v1/chat/completions` 没有这个字段，兼容层会忽略 `num_ctx`） | **两边都要设**：① App 的接口设置里把「上下文长度」填成服务端的实际值（Ollama 默认填 4096）；② 服务端设用户环境变量 `OLLAMA_CONTEXT_LENGTH=16384` 或 Modelfile `PARAMETER num_ctx 16384`，**完全退出并重启 Ollama**，用 `ollama ps` 的 `CONTEXT` 列确认。显存不够往 8192 退。详见 ADR-57 |
 | 设了 `OLLAMA_CONTEXT_LENGTH` 但 `ollama ps` 的 CONTEXT 还是 4096 | 只设了当前终端 / 进程的环境变量，或只关了窗口没退出托盘进程 | 设**用户级**环境变量并完全退出 Ollama 再启动；`ollama ps` 的 `CONTEXT` 是唯一判据 |
 | 设置页改了「上下文长度」，服务端行为没变 | 设计如此：这个数从不下发，只决定 App 少发多少正文、裁掉多少旧对话、`max_tokens` 给多大 | 要改服务端窗口去 Ollama 侧设；App 里的值只是让两边对上 |

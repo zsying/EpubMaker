@@ -358,13 +358,12 @@ export default function AISettings() {
                 onChange={(e) => setDraft({ ...draft, contextLength: e.target.value })}
               />
               <small className="ai-set-hint">
-                该模型一次能处理多少 tokens。App 只用它裁剪导读正文与对话历史、限制回答长度，
-                <b>不会下发给服务商</b>，请填服务端的实际值。
+                该模型一次能处理多少 tokens，请填服务端的实际值。App 只用它裁剪导读与对话历史、
+                限制回答长度，<b>不会下发给服务商</b>。
                 {view?.contextLengthDefault
                   ? `留空按 ${view.contextLengthDefault} 处理。`
                   : '留空使用默认值。'}
-                Ollama 默认 4096，要变大需在其服务端设置 OLLAMA_CONTEXT_LENGTH 或 Modelfile 的
-                num_ctx 并重启；本地与内网地址的超时放宽到 120 秒。
+                Ollama 默认 4096，更大需在服务端改 num_ctx 并重启。
               </small>
             </div>
 
