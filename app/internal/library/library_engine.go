@@ -48,6 +48,12 @@ func RenderChapter(bookID, chapterID string) (*ChapterRender, error) {
 		raw = ""
 	}
 	body := html.ExtractBody(raw)
+	// A pre-paginated page is a picture with a text overlay on top of it, and
+	// only the overlay survives this reader; draw the picture instead. See
+	// fixedpage.go.
+	if img, ok := fixedPageHTML(bookID, ch.Href, raw, body); ok {
+		return &ChapterRender{Title: ch.Title, HTML: img}, nil
+	}
 	out := html.RewriteResourceUrls(body, ch.Href, func(target string) string {
 		if !storage.ContentExists(bookID, target) {
 			return ""

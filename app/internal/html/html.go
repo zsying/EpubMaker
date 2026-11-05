@@ -33,6 +33,12 @@ var urlAttrRe = regexp.MustCompile(`(\s(?:src|poster|data)\s*=\s*)(["'])([^"']*?
 // resource reference and must keep being inlined.
 var anchorTagRe = regexp.MustCompile(`(?is)<a\b[^>]*>`)
 
+// linkTagRe matches a whole <link …> start tag; relAttrRe the rel attribute
+// inside one. A stylesheet link is the only pointer to a pre-paginated book's
+// page pictures, so these two are how RenderChapter finds them.
+var linkTagRe = regexp.MustCompile(`(?is)<link\b[^>]*>`)
+var relAttrRe = regexp.MustCompile(`(?is)\srel\s*=\s*["']([^"']*)["']`)
+
 // hrefAttrRe matches the href attribute inside one <a> tag.
 var hrefAttrRe = regexp.MustCompile(`(\shref\s*=\s*)(["'])([^"']*?)(["'])`)
 
@@ -448,6 +454,42 @@ func CollectReferences(htmlStr, fromFile string) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// StylesheetLinks returns the hrefs of the document's <link rel="stylesheet">
+// elements, in the order they appear and unresolved — the caller knows which
+// file they came from.
+func StylesheetLinks(doc string) []string {
+	var out []string
+	for _, tag := range linkTagRe.FindAllString(doc, -1) {
+		rel := relAttrRe.FindStringSubmatch(tag)
+		if rel == nil || !strings.Contains(strings.ToLower(rel[1]), "stylesheet") {
+			continue
+		}
+		if h := hrefAttrRe.FindStringSubmatch(tag); h != nil && h[3] != "" {
+			out = append(out, h[3])
+		}
+	}
+	return out
+}
+
+// RuleBackgroundImage returns the url(...) that the stylesheet's rule for
+// `selector` (written as it appears, e.g. "#page003") sets as a background.
+//
+// Pre-paginated EPUBs paint their pages this way — one absolutely positioned
+// box per page whose picture is a CSS background — so this is the only place
+// the picture is named at all. Grouped selectors (`#a, #b { … }`) are not
+// handled: the shape only has to cover the converter output that exists.
+func RuleBackgroundImage(css, selector string) string {
+	re := regexp.MustCompile(`(?s)` + regexp.QuoteMeta(selector) + `\s*\{([^{}]*)\}`)
+	m := re.FindStringSubmatch(css)
+	if m == nil || !strings.Contains(strings.ToLower(m[1]), "background") {
+		return ""
+	}
+	if u := cssUrlRe.FindStringSubmatch(m[1]); u != nil {
+		return u[1]
+	}
+	return ""
 }
 
 // CollectCssReferences returns the set of internal resources referenced by

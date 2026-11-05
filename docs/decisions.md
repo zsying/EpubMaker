@@ -2895,3 +2895,55 @@ if (t.to === '/') {
 
 **门禁。** `web/e2e/restore-layout.cjs`：把窗口高度改小制造一次真实重排，断言 ①页数确实变了
 ②页顶文字没变 ③页码跟着文字走了。改前 R2 必红（保的是页码），改后三项全绿。
+
+## ADR-61 固定版式的页，就按一张图渲染
+
+**问题。** 书架第一本《Hermione Granger》进去之后一张图都没有：整页只剩几行英文按顺序堆在左上角
+（"FIERCE FEMALES OF FICTION / HERMIONE GRANGER / HARRY POTTER…"），其余空白。书架的封面缩略图
+反而是正常的——所以第一眼会被当成"封面坏了"。
+
+**现场（真机导出的 `original.epub` 与运行中的 DOM）。** 这是一本 pre-paginated 的固定版式书：
+
+| 事实 | 值 |
+| --- | --- |
+| `content.opf` | `<meta property="rendition:layout">pre-paginated</meta>`、`original-resolution 870x1297`、带 smil 朗读 |
+| 每页 xhtml | `<div id="page003" style="position:absolute;left:0;top:0;width:870px;height:1297px;">` 里面全是绝对定位的 `<span id="word1">` |
+| 图在哪 | **只在 `styles/styles.css` 里**：`#page003 { background-image: url("../images/page003.jpg") }` |
+| 图片文件 | 都在：`OEBPS/images/page003.jpg …`，200–330 KB |
+| 渲染后的 DOM | 无 `<img>`，`getComputedStyle(...).backgroundImage === "none"`，`id` 已变成 `data-anc="page003"` |
+
+三处各自都"有理"，合起来把图抹掉了：
+
+1. **书的 CSS 从不加载**（ADR-20 的决定），所以 `#page003` 的 `background-image` 从没生效过。
+2. `RenderChapter` 的 `IdsToAnchors` 把**所有** `id` 改成 `data-anc`（目录锚点要这个），所以就算
+   加载了 CSS，`#page003` 也匹配不上了。这条不是 bug：`id` 必须让位给锚点。
+3. **ADR-20 的 `position: static !important`** 把文字层压成普通流，于是 870px 宽的一页塌成一列
+   断行——这就是那堆"word salad"。
+
+**决定。** 一页如果本质就是一整张图，就按一张图渲染：`RenderChapter` 在流式处理**之前**判一次，
+命中则整章返回 `<img src="data:…" alt="本页文字">`，图片由阅读器现有的 `max-width:100%` 规则
+缩到栏宽。判据是**结构**的，不用 OPF（OPF 不落盘）：
+
+1. body 的**第一个元素**是 `position:absolute`，且内联样式里宽度、高度都 ≥200px（页盒）；
+2. 该元素的 `id` 在章节自己 `<link rel=stylesheet>` 指向的样式表里有一条带 `url()` 的 `background`；
+3. 那个 url 在 `storage` 里真的存在。
+
+任一条不满足就退回原来的流式渲染——所以"图丢了"的书仍然能看到文字，而不是一个破图。
+
+**代价（写在这里，免得下次当 bug 报）。**
+
+- 这类页**没有可选文字**：原页面的文字层是图片内容的定位副本，去掉它不丢信息，丢的是选词、划线、
+  批注、以及听书的 span（这一章没有可朗读的文字）。
+- 章节 = 一页，页码显示 `1/1`；进度 offset 恒为 0。都是真的：固定版式没有"重排后的第几页"。
+- `alt` 保留本页文字（截断 300 字），屏幕阅读器和日志仍有内容。
+
+**否决。** 加载书内 CSS：ADR-20 的两条理由（抢宿主 `#root`/`.main` 选择器、绝对定位把书页带出栏）
+一条都没变。用 `transform: scale()` 缩放整页以保住文字层：需要一个 JS 量出来的缩放系数，牵动分页、
+offset 映射、标注偏移，而买到的只是"图片上的字可以被选中"。拒绝渲染并提示"不支持固定版式"：
+读者手里是一本打不开的书，比一页能看的图差。
+
+**后手。** 真正的固定版式渲染器（页盒按列宽缩放、文字层与 smil 朗读都保留）留给以后；入口就是
+`fixedpage.go`，届时把这里的 `<img>` 换成"缩放后的页盒"即可，渲染判据不用重写。
+
+**证据。** `app/internal/library/fixedpage_test.go` 3 项：整页图渲染成 `<img>` 且文字进 `alt`、
+图缺失时退回流式、普通段落即使有 background 规则也不会被当页图。

@@ -72,6 +72,10 @@
    `FORBID_ATTR: ['class','id']`——epub 自带的 `id="root"` 会抢宿主的 `#root`。因此**章节 HTML 里永远
    不要指望 `id`**：nav 指向的 `#filepos…` 由 `RenderChapter` 改写成 `data-anc`（`data-*` 默认放行），
    前端用 `[data-anc="…"]` 查、`sentence.ts` 的 `anchorOffset()` 换成文本偏移再落页。
+   因为 `id` 一律被改写，**书自带的 CSS 选择器（`#page003`）在本应用里永远匹配不上**；固定版式
+   （`rendition:layout=pre-paginated`）的页图就是这样丢的，只能由 `RenderChapter` 在净化前把整页
+   图取出来当 `<img>`（`fixedpage.go`，ADR-61）。判据只认"第一个元素是 ≥200px 的 absolute 页盒
+   + 它的 id 在链接样式表里有 background url + 图在盘上"，别放宽成"有 background 就当页图"。
 
 ### 阅读器
 
