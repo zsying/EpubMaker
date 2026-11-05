@@ -611,6 +611,10 @@ export default function Reader() {
   // Used to derive a page number from a stored offset (bookmark / annotation /
   // progress) and vice-versa, so layout changes (font size / window) don't drift.
   const offsetMapRef = useRef<Array<{ offset: number; page: number }>>([]);
+  // Which chapter that map describes. A map outlives the chapter it was built
+  // for (nothing clears it on a chapter change), and an offset read from it
+  // would then point into text that is no longer on screen.
+  const mapCidRef = useRef<string | null>(null);
   // Always holds the latest measureAndLayout so callbacks captured in long-lived
   // effects (e.g. the ResizeObserver, which only re-binds on mode change) never
   // run a stale closure with outdated state.
@@ -1068,6 +1072,7 @@ export default function Reader() {
       cum += len;
     }
     offsetMapRef.current = samples;
+    mapCidRef.current = htmlChapterRef.current;
   }
 
   // Maps a layout-independent source character offset to the visual page it
@@ -1229,15 +1234,20 @@ export default function Reader() {
     setStripCols(cols);
     setPageCount(pc);
 
-    // Build the layout-independent offset->page map BEFORE deriving any page,
-    // using the geometry we just measured (cw/ch are the local, correct values
-    // — reading them from React state here could be stale within this pass).
-    buildOffsetMap(stride);
+    // Capture the source offset of the page on screen BEFORE the map is
+    // rebuilt. It has to be read in the layout the reader is looking at and
+    // then looked up in the new one; reading it after the rebuild keeps the
+    // page NUMBER and silently swaps the text, which is how a chapter that
+    // first measured short (the column strip before the web font settles) came
+    // back 18% early on the next open. Only the current chapter's map can
+    // answer this — after a chapter change the map still describes the old one.
+    const keepOffset =
+      mapCidRef.current === htmlChapterRef.current ? pageStartOffset(pageIndex) : null;
 
-    // Capture the source offset of the currently shown page so a layout change
-    // (font size / window / DPI) keeps the same text in view instead of the
-    // same (now wrong) page number.
-    const keepOffset = pageStartOffset(pageIndex);
+    // Build the layout-independent offset->page map using the geometry we just
+    // measured (cw/ch are the local, correct values — reading them from React
+    // state here could be stale within this pass).
+    buildOffsetMap(stride);
 
     // Same rule as maxPageIndex below: the last spread may be a short one, so
     // the ceiling is the last page-aligned index with content, not pc - ppv.
