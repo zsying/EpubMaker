@@ -92,6 +92,14 @@ import { lastTextPage } from '../columns';
 const FONT_KEY = 'epubmaker.fontSize';
 const TOC_DOCK_KEY = 'epubmaker.tocDocked';
 
+// One nav entry that points *inside* a document: what the reader calls the
+// section, and the character offset the page has to reach before it may claim
+// that name.
+type SectionRow = { href: string; title: string; offset: number };
+type SectionTable = { doc: string; html: string; rows: SectionRow[] };
+const NO_SECTIONS: SectionTable = { doc: '', html: '', rows: [] };
+const EMPTY_ROWS: SectionRow[] = [];
+
 // Where scroll mode parks its position, per book. Since progress moved to the
 // backend (`PageIntent` 'restore' re-derives the page from a source offset) no
 // one reads this key back — the write in the chapter effect is now the only
@@ -106,10 +114,6 @@ const TOC_DOCK_W = 268;
 // Height of the top/bottom band that reveals (or, on touch, toggles) the reader
 // chrome. Same band for hover and tap so the affordance is in one place.
 const CHROME_EDGE = 64;
-
-/** Below this the scroll-mode aside is hidden (it becomes the drawer), so no
- *  outline is on screen to highlight. Matches the CSS breakpoint. */
-const NARROW_QUERY = '(max-width: 980px)';
 
 // restore carries a layout-independent source character offset (not a page
 // number), so the target page is re-derived from the current layout.
@@ -1497,6 +1501,8 @@ export default function Reader() {
   nextRef.current = next;
   const prevRef = useRef(prev);
   prevRef.current = prev;
+  const currentRef = useRef<string | null>(current);
+  currentRef.current = current;
   const progressPct = chapters.length
     ? ((idx + (pageCount ? pageIndex / pageCount : 0)) / chapters.length) * 100
     : 0;
@@ -1667,70 +1673,88 @@ export default function Reader() {
   const currentChapter = current ? (chapters.find((c) => c.id === current) ?? null) : null;
   const activeDoc = currentChapter?.href ?? null;
 
-  /* The media notification's contents. Published only when the widget would
-     actually look different: the session object is rebuilt on every sentence,
-     and one notification per sentence would be several hundred pointless
-     updates in a single chapter. */
-  useEffect(() => {
-    const np: NowPlaying = listen
-      ? {
-          active: true,
-          playing: listen.playing,
-          // The chapter is what the reader is following; the book goes under it.
-          title: currentChapter?.title || book?.title || '',
-          artist: book?.title || '',
-          canPrev: listen.index > 0 || !!prev,
-          canNext: listen.index < spansRef.current.length - 1 || !!next,
-        }
-      : INACTIVE_NOW_PLAYING;
-    const json = JSON.stringify(np);
-    if (json === nowPlayingRef.current) return;
-    nowPlayingRef.current = json;
-    publishNowPlaying(np);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listen, currentChapter, book, prev, next]);
+  /* ---- which section of the document the page is in ---- */
+  // The book's names live on the nav, and one nav may name several sections
+  // inside a single document: 邓小平时代's 第15章 and 第16章 both live in
+  // index_split_009, at #filepos1406264 and #filepos1500047. The reader's
+  // addressable unit is the document (progress stores a document id plus a
+  // character offset — the shape of a CFI, not of a chapter), so the top bar
+  // said 第15章 over 第16章's page and 下一章 stepped documents, opening 第17章
+  // and skipping a chapter the file happened to contain.
+  //
+  // The table below is the bridge: every nav anchor of this document with the
+  // character offset it stands at. Built once per rendered document, because a
+  // character offset survives font size, rotation and the keyboard — the same
+  // reason progress is stored that way.
+  const [sections, setSections] = useState<SectionTable>(NO_SECTIONS);
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
+  const titleByHref = useMemo(() => {
+    const m = new Map<string, string>();
+    const walk = (es: TocEntry[]) => {
+      for (const e of es) {
+        if (e.href && e.title && !m.has(e.href)) m.set(e.href, e.title);
+        if (e.children?.length) walk(e.children);
+      }
+    };
+    walk(toc);
+    return m;
+  }, [toc]);
+  useLayoutEffect(() => {
+    const root = contentRef.current;
+    const doc = activeDoc ?? '';
+    // `htmlChapterRef` is the document the html in the DOM belongs to, and it
+    // only moves when the fetch lands. Without this check a chapter change
+    // would measure the *previous* chapter's nodes and file their offsets
+    // under the new one.
+    if (!root || !doc || !safeHtml || htmlChapterRef.current !== current) {
+      setSections(NO_SECTIONS);
+      return;
+    }
+    const rows: SectionRow[] = [];
+    for (const href of hrefsInDoc(toc, doc)) {
+      const el = anchorElement(root, anchorIdOf(href));
+      // An entry whose anchor the sanitizer dropped, or one that names the
+      // document itself without a fragment, has no place on the page: it can
+      // neither name a page nor be stepped to. Skipping it leaves the previous
+      // section standing as the name of those pages.
+      if (!el) continue;
+      rows.push({ href, title: titleByHref.get(href) ?? '', offset: anchorOffset(root, el) });
+    }
+    rows.sort((a, b) => a.offset - b.offset);
+    setSections({ doc: current ?? doc, html: safeHtml, rows });
+  }, [current, activeDoc, safeHtml, toc, titleByHref]);
+  // Rows measured against the previous document would name the wrong page:
+  // until this render's html has been measured there are none, and the reader
+  // falls back to the chapter's own title.
+  const sectionRows =
+    sections.html === safeHtml && sections.doc === (current ?? '') ? sections.rows : EMPTY_ROWS;
 
-  // Which section the reader is inside. A nav can name several sections inside
-  // one document — 邓小平时代's 第6章 and 第7章 both live in split_004 — so
-  // matching rows by document lit both of them, which is what made a chapter
-  // look duplicated. The section is the last entry of this document whose
-  // anchor has already passed the bottom edge of what is on screen, measured as
-  // a character offset so it means the same thing in both reading modes. Until
-  // it has been measured the first entry of the document stands in, so exactly
-  // one row is ever highlighted.
+  // The section whose anchor has already passed the bottom edge of what is on
+  // screen, measured as a character offset so it means the same thing in both
+  // reading modes. Matching rows by document instead lit 第15章 and 第16章 at
+  // once, which is what made a chapter look duplicated.
   const [activeSection, setActiveSection] = useState<string | null>(null);
-  // A list has to be on screen for its highlight to matter: the paged reader's
-  // drawer and dock, or the scroll reader's aside — which CSS replaces with the
-  // drawer below 980px.
-  const [wideLayout, setWideLayout] = useState(() => !window.matchMedia(NARROW_QUERY).matches);
+  const activeSectionRef = useRef<string | null>(null);
+  activeSectionRef.current = activeSection;
   useEffect(() => {
-    const mq = window.matchMedia(NARROW_QUERY);
-    const onChange = () => setWideLayout(!mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-  const tocVisible = tocOpen || tocDocked || (mode === 'scroll' && wideLayout);
-  useEffect(() => {
-    if (!navView || !tocVisible || !activeDoc) {
+    if (!activeDoc) {
       setActiveSection(null);
       return;
     }
-    const hrefs = hrefsInDoc(toc, activeDoc);
-    if (hrefs.length <= 1) {
-      setActiveSection(hrefs[0] ?? null);
+    if (sectionRows.length <= 1) {
+      setActiveSection(sectionRows[0]?.href ?? null);
       return;
     }
-    const root = contentRef.current;
-    if (!root) {
-      setActiveSection(hrefs[0]);
-      return;
-    }
+    // Not laid out yet. Naming from an empty offset map would point at the last
+    // section of the document; `pageCount` re-runs this the moment the measure
+    // pass lands.
+    if (mode === 'paged' && offsetMapRef.current.length === 0) return;
     const pick = () => {
       const pos = mode === 'paged' ? offsetAfterLastPage() : offsetAtViewportY(true);
-      let best = hrefs[0];
-      for (const href of hrefs) {
-        const el = anchorElement(root, anchorIdOf(href));
-        if (el && anchorOffset(root, el) <= pos) best = href;
+      let best = sectionRows[0].href;
+      for (const r of sectionRows) {
+        if (r.offset <= pos) best = r.href;
       }
       setActiveSection(best);
     };
@@ -1759,7 +1783,44 @@ export default function Reader() {
     // `html` and `pageCount` stand in for "the chapter was laid out": the first
     // render after a chapter change has no offset map yet, and measuring twice
     // is cheaper than a highlight that never catches up.
-  }, [navView, tocVisible, activeDoc, toc, mode, pageIndex, pageCount, html]);
+  }, [activeDoc, sectionRows, mode, pageIndex, pageCount, html]);
+
+  // The section on screen decides three things at once — the title, how far a
+  // chapter step goes, and whether that step exists at all — so all three read
+  // the same index and cannot disagree.
+  const sectionIndex = activeSection ? sectionRows.findIndex((r) => r.href === activeSection) : -1;
+  const sectionStep = (dir: 1 | -1) =>
+    sectionIndex >= 0 ? (sectionRows[sectionIndex + dir] ?? null) : null;
+  const prevTarget = sectionStep(-1) ?? prev;
+  const nextTarget = sectionStep(1) ?? next;
+  const displayTitle =
+    (activeSection ? titleByHref.get(activeSection) : '') ||
+    currentChapter?.title ||
+    book?.title ||
+    '';
+
+  /* The media notification's contents. Published only when the widget would
+     actually look different: the session object is rebuilt on every sentence,
+     and one notification per sentence would be several hundred pointless
+     updates in a single chapter. */
+  useEffect(() => {
+    const np: NowPlaying = listen
+      ? {
+          active: true,
+          playing: listen.playing,
+          // The chapter is what the reader is following; the book goes under it.
+          title: displayTitle,
+          artist: book?.title || '',
+          canPrev: listen.index > 0 || !!prevTarget,
+          canNext: listen.index < spansRef.current.length - 1 || !!nextTarget,
+        }
+      : INACTIVE_NOW_PLAYING;
+    const json = JSON.stringify(np);
+    if (json === nowPlayingRef.current) return;
+    nowPlayingRef.current = json;
+    publishNowPlaying(np);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listen, displayTitle, book, prevTarget, nextTarget]);
 
   const activeSet = useMemo(() => {
     if (!navView || !activeDoc) return new Set<string>();
@@ -1862,6 +1923,39 @@ export default function Reader() {
       anchorJumpRef.current = { cid, anchor };
       setAnchorNonce((n) => n + 1);
     }
+  }
+
+  /** One chapter step, where "chapter" means the section the reader is looking
+   *  at — not the file that happens to hold it.
+   *
+   *  A document may carry several of the book's sections (第15章 and 第16章 in
+   *  one split file), so stepping by document opened 第17章 from the end of
+   *  第15章 and silently skipped a chapter. The step therefore walks the same
+   *  table the title reads, and only at the last section of the document does
+   *  it continue into the neighbouring document.
+   *
+   *  Refs, not closed-over state: this is called from the page-turn machinery,
+   *  the key handler that is registered once per chapter, and the buttons. */
+  function stepChapter(dir: 1 | -1) {
+    if (previewRef.current) return;
+    const cid = currentRef.current;
+    if (!cid) return;
+    const rows = sectionsRef.current.rows;
+    const i = rows.findIndex((r) => r.href === activeSectionRef.current);
+    if (i >= 0) {
+      let j = i + dir;
+      // Two nav entries can share one anchor (a parent and its first child, or
+      // two labels for the same heading). Stepping onto the twin would land on
+      // the page the reader is already on and read as a dead button, so the
+      // walk skips anything at the same offset.
+      while (j >= 0 && j < rows.length && rows[j].offset === rows[i].offset) j += dir;
+      if (j >= 0 && j < rows.length) {
+        pickToc(cid, rows[j].href);
+        return;
+      }
+    }
+    const neighbour = dir > 0 ? nextRef.current : prevRef.current;
+    if (neighbour) openChapter(neighbour.id, { type: dir > 0 ? 'first' : 'last' });
   }
 
   /** Follow a `<a data-doc-href>` from the chapter body. The backend rewrites
@@ -2451,8 +2545,10 @@ export default function Reader() {
           turn(e.shiftKey ? -1 : 1);
         }
       } else {
-        if (e.key === 'ArrowLeft' && prev) setCurrent(prev.id);
-        if (e.key === 'ArrowRight' && next) setCurrent(next.id);
+        // Scroll mode steps chapters from the keyboard. Same rule as the
+        // buttons: the section on screen, not the file that holds it.
+        if (e.key === 'ArrowLeft') stepChapter(-1);
+        if (e.key === 'ArrowRight') stepChapter(1);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -3341,7 +3437,7 @@ export default function Reader() {
       >
         {iconBack}
       </button>
-      <div className="m-title">{currentChapter?.title || book.title}</div>
+      <div className="m-title">{displayTitle}</div>
       <button
         className="chrome-icon text ai-guide-btn"
         onClick={openGuide}
@@ -3367,8 +3463,8 @@ export default function Reader() {
       <div className="m-slider-row">
         <button
           className="chrome-icon text"
-          disabled={!prev || !!preview}
-          onClick={() => prev && openChapter(prev.id, { type: 'last' })}
+          disabled={!prevTarget || !!preview}
+          onClick={() => stepChapter(-1)}
         >
           上一章
         </button>
@@ -3391,8 +3487,8 @@ export default function Reader() {
         />
         <button
           className="chrome-icon text"
-          disabled={!next || !!preview}
-          onClick={() => next && openChapter(next.id, { type: 'first' })}
+          disabled={!nextTarget || !!preview}
+          onClick={() => stepChapter(1)}
         >
           下一章
         </button>
@@ -4053,7 +4149,7 @@ export default function Reader() {
           (the reader may turn the chrome off and still want pause). */}
       {listen && (
         <ListenBar
-          title={currentChapter?.title || book.title}
+          title={displayTitle}
           playing={listen.playing}
           rate={listen.rate}
           index={listen.index}
@@ -4211,11 +4307,11 @@ export default function Reader() {
           {overlayLayer}
 
           <div className="reader-nav">
-            <button className="btn" disabled={!prev} onClick={() => prev && openChapter(prev.id)}>
-              ← {prev ? prev.title.slice(0, 18) : '已是第一章'}
+            <button className="btn" disabled={!prevTarget} onClick={() => stepChapter(-1)}>
+              ← {prevTarget ? prevTarget.title.slice(0, 18) : '已是第一章'}
             </button>
-            <button className="btn" disabled={!next} onClick={() => next && openChapter(next.id)}>
-              {next ? next.title.slice(0, 18) : '已是最后一章'} →
+            <button className="btn" disabled={!nextTarget} onClick={() => stepChapter(1)}>
+              {nextTarget ? nextTarget.title.slice(0, 18) : '已是最后一章'} →
             </button>
           </div>
         </div>
@@ -4493,8 +4589,8 @@ export default function Reader() {
                   <span>{book.author || '未知作者'}</span>
                 </div>
               </div>
-              <div className="chrome-center" title={currentChapter?.title || undefined}>
-                {currentChapter?.title || '尚未打开章节'}
+              <div className="chrome-center" title={displayTitle || undefined}>
+                {displayTitle || '尚未打开章节'}
               </div>
               <div className="chrome-right">
                 <span className="muted" style={{ fontSize: 12 }}>

@@ -133,7 +133,10 @@
     spine 一份文档一行。**不要**再把 nav 没点名的章节「织回」树里（ADR-31 已废弃：会凭空多出一行
     「书名」、一份文档里两个小节同时高亮）。两种粒度别混：`chapters` 是 spine 文档，`books.toc` 是
     nav 小节，`flattenTOC` 的键必须 `docKey()`（去 `#fragment`）。高亮永远只有一行，取「锚点已越过
-    当前屏底」的最后一个（`offsetAfterLastPage()`）。详见 ADR-36。
+    当前屏底」的最后一个（`offsetAfterLastPage()`）。**标题与「上一章/下一章」也必须用这一行**
+    （`displayTitle` / `stepChapter` 读的是同一张 `sections` 表）：一份文档装两章时（邓小平时代
+    15/16 章同在 `index_split_009`），按"文档"命名会说错章，按"文档"步进会跳过整章——两个已经
+    被用户报过的症状。详见 ADR-36、ADR-59。
 
 ### 界面
 
