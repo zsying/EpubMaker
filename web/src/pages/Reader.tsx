@@ -22,6 +22,7 @@ import {
   SummaryResult,
   TocEntry,
 } from '../api';
+import { readerLog, readerTrace, shortId } from '../readerLog';
 import { toast, toastError } from '../toast';
 import { EDGE_GAP } from '../overlay';
 import { wordAt, isCJK, stripInvisible } from '../wordHit';
@@ -600,6 +601,69 @@ export default function Reader() {
   // last page instead of the new one's. Stamped at setHtml time, in both the
   // success and the failure branch, so a failed load still releases intents.
   const htmlChapterRef = useRef<string | null>(null);
+
+  /* ---- reader heartbeat ----
+     A frozen reader leaves nothing behind: no error, no failed call, just a
+     screen that stops answering. One line every fifteen seconds turns that into
+     a timeline — heartbeats that keep coming while the page does not move point
+     at the compositor, heartbeats that stop point at the main thread. Assigned
+     on every render so the interval can be registered once and still see the
+     current page; re-registering it per page turn would also reset the phase,
+     which is exactly what makes a gap unreadable. */
+  const beatRef = useRef({
+    page: 0,
+    pages: 1,
+    mode: '',
+    cid: '',
+    html: '',
+    fx: false,
+    peek: false,
+    pv: false,
+  });
+  beatRef.current = {
+    page: pageIndex,
+    pages: pageCount,
+    mode,
+    cid: shortId(current),
+    html: shortId(htmlChapterRef.current),
+    fx: fxOut,
+    peek: !!peek,
+    pv: !!preview,
+  };
+  useEffect(() => {
+    // A hidden WebView is meant to be silent, and a frozen one writes nothing at
+    // all: both show up as a gap in the file, so skip the noise rather than
+    // filling it with identical lines.
+    const beat = () => {
+      if (document.hidden) return;
+      // File only: 240 lines an hour would otherwise own the 300-entry ring the
+      // 诊断日志 page shows (see logx.LevelTrace).
+      readerTrace('心跳', beatRef.current);
+    };
+    beat();
+    const timer = window.setInterval(beat, 15000);
+    // A main-thread stall long enough to look like a freeze leaves a longtask
+    // entry behind even when it leaves no error. 800ms is well under the point
+    // where a reader would call it 卡住 and well over a slow layout pass.
+    let observer: PerformanceObserver | null = null;
+    if (typeof PerformanceObserver !== 'undefined') {
+      try {
+        observer = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) {
+            if (e.duration >= 800)
+              readerLog('warn', '长任务', { ms: Math.round(e.duration), ...beatRef.current });
+          }
+        });
+        observer.observe({ entryTypes: ['longtask'] });
+      } catch {
+        observer = null; // not every engine has longtask
+      }
+    }
+    return () => {
+      window.clearInterval(timer);
+      observer?.disconnect();
+    };
+  }, []);
   const locationUsedRef = useRef(false);
   // A selection to raise once the jump target is actually on screen: the
   // notebook hands over the word's offsets, the annotation drawer the line's.
@@ -1446,10 +1510,21 @@ export default function Reader() {
   /* ---- progress persistence (paged mode) ---- */
   useEffect(() => {
     if (mode !== 'paged' || !current || preview) return;
-    const flush = () => {
-      api.saveProgress(id, current, offsetForPage(pageIndex), pageCount).catch(() => {});
+    // What got written, and why. A reader who says "it came back to the wrong
+    // page" is describing the end of a chain the log can already have: the
+    // offset here, then whatever the next mount resolved it to (ADR-60).
+    const flush = (why: string) => {
+      const off = offsetForPage(pageIndex);
+      readerLog('debug', '保存进度', {
+        why,
+        cid: shortId(current),
+        page: pageIndex,
+        pages: pageCount,
+        off,
+      });
+      api.saveProgress(id, current, off, pageCount).catch(() => {});
     };
-    const t = setTimeout(flush, 600);
+    const t = setTimeout(() => flush('翻页'), 600);
     // A debounce that has not elapsed yet is a page that never got saved: a
     // phone freezes the WebView the moment the app goes to the background, and
     // the freeze beats the 600ms. These two events are the last chance to
@@ -1457,14 +1532,15 @@ export default function Reader() {
     // still the one on screen. `visibilitychange` is the phone's case (Home,
     // another app), `pagehide` the tab being closed or navigated away.
     const onHide = () => {
-      if (document.visibilityState === 'hidden') flush();
+      if (document.visibilityState === 'hidden') flush('切到后台');
     };
+    const onPageHide = () => flush('离开页面');
     document.addEventListener('visibilitychange', onHide);
-    window.addEventListener('pagehide', flush);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       clearTimeout(t);
       document.removeEventListener('visibilitychange', onHide);
-      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('pagehide', onPageHide);
     };
   }, [mode, current, pageIndex, pageCount, id, preview]);
 
@@ -1474,26 +1550,31 @@ export default function Reader() {
     const scroller = mainRef.current;
     if (!scroller) return;
     let timer = 0;
-    const saveNow = () => api.saveProgress(id, current, offsetAtViewportTop(), 1).catch(() => {});
+    const saveNow = (why: string) => {
+      const off = offsetAtViewportTop();
+      readerLog('debug', '保存进度', { why, mode: 'scroll', cid: shortId(current), off });
+      api.saveProgress(id, current, off, 1).catch(() => {});
+    };
     const onScroll = () => {
       // In scroll mode, scrolling IS the page turn: the reader has moved the
       // text themselves, so the voice must stop dragging it back to the
       // sentence it is reading. Our own reveal-scroll is not that.
       if (!recentScrollWasOurs()) pauseFollow();
       window.clearTimeout(timer);
-      timer = window.setTimeout(saveNow, 800);
+      timer = window.setTimeout(() => saveNow('滚动'), 800);
     };
     // Same last chance as paged mode: an 800ms debounce loses to a freeze.
     const onHide = () => {
-      if (document.visibilityState === 'hidden') saveNow();
+      if (document.visibilityState === 'hidden') saveNow('切到后台');
     };
+    const onPageHide = () => saveNow('离开页面');
     scroller.addEventListener('scroll', onScroll, { passive: true });
     document.addEventListener('visibilitychange', onHide);
-    window.addEventListener('pagehide', saveNow);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       scroller.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onHide);
-      window.removeEventListener('pagehide', saveNow);
+      window.removeEventListener('pagehide', onPageHide);
       window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1924,10 +2005,21 @@ export default function Reader() {
   /** A click in the outline: open the chapter the entry belongs to, then move
    *  to the section it names. Most nav entries point inside their document
    *  (`…html#filepos330338`) — the chapter is only the container. */
-  function pickToc(cid: string, href?: string) {
+  function pickToc(cid: string, href?: string, why = '目录') {
     if (previewRef.current) return;
     anchorJumpRef.current = null;
     const anchor = href ? anchorIdOf(href) : '';
+    // The jump the reader made: which document it came from, which one it aims
+    // at, and the anchor inside it. 邓小平时代's "jumped to 第16章 but came back
+    // to 第15章" had no record of this step at all, which left two readings of
+    // the same report indistinguishable (ADR-59).
+    readerLog('info', `${why}跳转`, {
+      from: shortId(currentRef.current),
+      to: shortId(cid),
+      anchor,
+      page: pageIndex,
+      pages: pageCount,
+    });
     openChapter(cid, { type: 'first' });
     if (anchor) {
       anchorJumpRef.current = { cid, anchor };
@@ -1960,11 +2052,18 @@ export default function Reader() {
       // walk skips anything at the same offset.
       while (j >= 0 && j < rows.length && rows[j].offset === rows[i].offset) j += dir;
       if (j >= 0 && j < rows.length) {
-        pickToc(cid, rows[j].href);
+        pickToc(cid, rows[j].href, dir > 0 ? '下一章' : '上一章');
         return;
       }
     }
     const neighbour = dir > 0 ? nextRef.current : prevRef.current;
+    readerLog('info', dir > 0 ? '下一章跳转' : '上一章跳转', {
+      from: shortId(cid),
+      to: shortId(neighbour?.id),
+      anchor: '',
+      page: pageIndex,
+      pages: pageCount,
+    });
     if (neighbour) openChapter(neighbour.id, { type: dir > 0 ? 'first' : 'last' });
   }
 

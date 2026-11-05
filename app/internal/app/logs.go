@@ -58,6 +58,21 @@ func (b *Backend) LogClient(level, cat, message, detail string) error {
 	return nil
 }
 
+// LogClientTrace is LogClient for entries that repeat on a timer: the reader's
+// heartbeat, one every fifteen seconds. They go to the file and not to the ring,
+// which is what the settings page scrolls — see logx.LevelTrace.
+func (b *Backend) LogClientTrace(cat, message, detail string) error {
+	if strings.TrimSpace(cat) == "" {
+		cat = "ui"
+	}
+	if d := strings.TrimSpace(detail); d != "" {
+		logx.Trace(cat, message, "detail", d)
+		return nil
+	}
+	logx.Trace(cat, message)
+	return nil
+}
+
 // SetTimezone tells the process what wall clock to log in. Android sandboxes
 // the app away from any zoneinfo database, so Go's time.Local falls back to
 // UTC there and every log line reads eight hours off the phone's clock. The

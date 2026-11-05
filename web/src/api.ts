@@ -1267,4 +1267,9 @@ export const api = {
   /** Records something the WebView saw — a JS error, a route change. Never throws. */
   logClient: (level: string, cat: string, message: string, detail: string) =>
     call<boolean>('LogClient', level, cat, message, detail),
+
+  /** The same, for lines that repeat on a timer: file only, never the ring the
+   *  settings page scrolls. See logx.LevelTrace. */
+  logTrace: (cat: string, message: string, detail: string) =>
+    call<boolean>('LogClientTrace', cat, message, detail),
 };
