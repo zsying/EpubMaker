@@ -326,6 +326,42 @@ export function prepareTts(engine: TtsEngine) {
   if (engine === 'system') nativeTts()?.prepare();
 }
 
+/** Where the phone's engine is *now*, for a reader that has just come back.
+ *
+ * A screen-off WebView is frozen (see docs/troubleshooting.md): the `start`
+ * events the engine emits during that time never arrive, while the engine keeps
+ * reading — its queue lives in Java. So on the way back the only source of
+ * truth is the bridge, and this is the question to ask it.
+ *
+ * `sid` is the sentence sounding now (`null` when there is none), `speaking` is
+ * whether the queue still has work in it: a queue that drained while the screen
+ * was off is a session that quietly stopped, and the reader has to say so rather
+ * than keep claiming it is playing. */
+export function nativeVoicePosition(): { sid: number | null; speaking: boolean } | null {
+  const bridge = nativeTts();
+  if (!bridge) return null;
+  let raw = '';
+  try {
+    raw = bridge.status?.() || '';
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const st = JSON.parse(raw) as { sid?: unknown; speaking?: unknown };
+    // The bridge sends "" when nothing is sounding, and `Number('')` is 0 — the
+    // first sentence. A blank id has to be "no sentence", never sentence one.
+    const id = typeof st.sid === 'string' ? st.sid.trim() : st.sid;
+    const n = id === '' || id === undefined || id === null ? NaN : Number(id);
+    return {
+      sid: Number.isFinite(n) && n >= 0 ? n : null,
+      speaking: st.speaking === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /* The Web Speech path — desktop only, and the fallback when the Android bridge
    is missing. It reports the same events so the reader needs no second path. */
 let webSpeaking: SpeechSynthesisUtterance | null = null;

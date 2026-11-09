@@ -6,6 +6,7 @@ import { toast } from './toast';
 import {
   chapterSpans,
   nativeTts,
+  nativeVoicePosition,
   OnlinePlayer,
   prepareTts,
   publishNowPlaying,
@@ -187,6 +188,10 @@ export function useListenSession(args: ListenSessionArgs) {
   // Same trick for the notification's buttons: they arrive on a channel the
   // host owns, installed once, and must reach the session as it is *now*.
   const listenCmdRef = useRef<(c: ListenCommand) => void>(() => {});
+  /** Same trick again for the return from a frozen WebView (see
+   * `resumeFromFrozen`): the listener is registered once, the reconciler has to
+   * be the one that knows the page as it is *now*. */
+  const frozenRef = useRef<() => void>(() => {});
   /** The last now-playing record handed to the host, as JSON. Publishing is a
    * side effect with a real cost on the phone (a notification rebuild), and the
    * session object is recreated on every sentence — so equality is judged on
@@ -217,6 +222,47 @@ export function useListenSession(args: ListenSessionArgs) {
     setFollowing(true);
     const L = listenRef.current;
     if (L) showListenSpan(L.index);
+  }
+
+  /** The phone froze us (the screen went off) and the page stopped hearing the
+   * voice.
+   *
+   * While the WebView is frozen the engine keeps reading — the queue lives in
+   * Java — but every `start` it emits is lost, so `index`, the page and the
+   * progress written from the page all stay at the sentence that was sounding
+   * when the screen went dark. That is the bug: the reader comes back, sees the
+   * book where they left it, and leaving the reader records that page. So on the
+   * way back the bridge is the only witness: adopt its sentence, put the page on
+   * it (the existing debounce then writes that position), and if the queue
+   * drained meanwhile say the session has stopped rather than show a play button
+   * that reads nothing.
+   *
+   * Only the phone's engine has a witness. The online voice is driven by JS, so
+   * a frozen WebView stops it in its tracks — there is nothing to catch up to.
+   * A reader who has turned away keeps their page: following is still theirs. */
+  function resumeFromFrozen() {
+    const L = listenRef.current;
+    if (!L || !L.playing || !followRef.current || L.engine !== 'system') return;
+    const pos = nativeVoicePosition();
+    if (!pos) return;
+    if (pos.sid !== null) {
+      if (pos.sid === L.index || pos.sid >= spansRef.current.length) return;
+      const s = { ...L, index: pos.sid };
+      listenRef.current = s;
+      setListen(s);
+      // Android already has the rest of the chapter queued; nothing to re-push,
+      // only the page and the band to catch up with it.
+      showListenSpan(pos.sid);
+      ttsLog('info', '回到应用，跟到朗读位置', `第 ${pos.sid + 1} 句`);
+      return;
+    }
+    if (pos.speaking) return;
+    // Drained while we could not hear it: the chapter ran out. Say so — do not
+    // start talking on the reader's behalf the moment they unlock the phone.
+    const s = { ...L, playing: false };
+    listenRef.current = s;
+    setListen(s);
+    ttsLog('info', '黑屏期间读完本章，停在这里', `第 ${L.index + 1} 句`);
   }
 
   /** Silences every engine at once. Called before any restart, so a sentence is
@@ -630,6 +676,19 @@ export function useListenSession(args: ListenSessionArgs) {
   listenHandlerRef.current = onTtsEvent;
   // Same for the notification's buttons.
   listenCmdRef.current = onListenCommand;
+  // And for the way back from a frozen WebView: the reconciler reads the page's
+  // geometry, so it has to be the one from this render, not from mount.
+  frozenRef.current = resumeFromFrozen;
+
+  // The one event a frozen page does get, eventually: it is visible again. This
+  // is registered once because the handler it calls is kept fresh in a ref.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') frozenRef.current();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, []);
 
   useEffect(() => {
     setTtsSink((e) => listenHandlerRef.current(e));

@@ -72,6 +72,15 @@ public class TtsBridge {
     private volatile boolean ready;
     /** Empty when the engine is fine; otherwise a stable code JS can explain. */
     private volatile String error = "";
+    /** The sentence the engine is speaking right now.
+     *
+     * Why the bridge has to remember this: when the screen goes off the WebView
+     * is frozen, so `start` / `done` events emitted during that time never reach
+     * JS — but the engine keeps reading, because the queue lives here. Without
+     * this field, a reader that comes back has no way to ask "where is the voice
+     * now", and the page (and the progress written from it) stays at the last
+     * sentence JS heard: the pre-black position. Read by `status()`. */
+    private volatile String speakingSid = "";
     /** Utterances handed to the engine and not yet reported done/error. */
     private int inflight;
     private float rate = 1f;
@@ -135,7 +144,11 @@ public class TtsBridge {
         });
     }
 
-    /** Engine state as JSON. Safe to call before init: reports what is known. */
+    /** Engine state as JSON. Safe to call before init: reports what is known.
+     *
+     * `sid` and `speaking` are what a reader that just came back from a frozen
+     * WebView needs: which sentence is sounding now, and whether the queue still
+     * has anything in it. See `speakingSid`. */
     @JavascriptInterface
     public String status() {
         JSONObject o = new JSONObject();
@@ -144,6 +157,8 @@ public class TtsBridge {
             o.put("error", error);
             o.put("rate", rate);
             o.put("voice", voiceName);
+            o.put("sid", speakingSid);
+            o.put("speaking", inflight > 0);
         } catch (Exception ignored) {
         }
         return o.toString();
@@ -360,6 +375,7 @@ public class TtsBridge {
         pending.clear();
         pendingChars = 0;
         inflight = 0;
+        speakingSid = "";
         sessionActive = false;
         main.removeCallbacks(drainGrace);
         if (tts != null) {
@@ -381,6 +397,8 @@ public class TtsBridge {
             // so a session that dies without a `clear` cannot strand it, and a
             // sentence starting is the one moment that proves we still need it.
             holdWakeLock();
+            // The truth JS cannot get while it is frozen (see speakingSid).
+            speakingSid = utteranceId == null ? "" : utteranceId;
             emit("start", utteranceId, null, null);
         }
 
@@ -410,6 +428,9 @@ public class TtsBridge {
         }
         if (inflight > 0) inflight--;
         if (inflight == 0 && pending.isEmpty()) {
+            // Nothing is sounding and nothing is queued: whatever JS does next,
+            // there is no sentence to point at.
+            speakingSid = "";
             // The queue ran dry, but the reader has not asked to stop: what
             // comes next is a chapter fetch and a re-render, and the process has
             // to stay awake and foreground through it. Dropping focus and the
