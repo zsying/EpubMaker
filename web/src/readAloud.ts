@@ -498,26 +498,36 @@ export class OnlinePlayer {
   private async pump() {
     if (this.running || this.stopped) return;
     this.running = true;
-    // Two failures in a row means the network or the voice is gone, not a
+    // Three failures in a row means the network or the voice is gone, not a
     // single hiccup. Walking the rest of the queue would then emit one error
     // per sentence — a toast storm that fixes nothing, so the player gives up
-    // after the second miss and the reader tells the user once.
+    // after the third miss and the reader tells the user once.
+    //
+    // Three, not two, and with a pause between them: the failure this used to
+    // hit most often was one reset handshake (see internal/netx), which is gone
+    // by the next attempt. Giving up on the second miss turned a two-second
+    // network stutter into "the online voice broke".
     let misses = 0;
     while (this.queue.length > 0 && !this.stopped) {
-      const item = this.queue.shift()!;
+      // Peeked, not shifted: a missed sentence is retried where it stands.
+      // Dropping it meant the reader heard the next sentence with a hole in
+      // between and was never told which one it lost.
+      const item = this.queue[0];
       const hit = audioCache.has(audioKey(item.text, this.voice, this.rate));
       const t0 = Date.now();
       let url: string;
       try {
         url = await fetchAudio(item.text, this.voice, this.rate);
       } catch {
-        if (++misses >= 2) {
+        if (++misses >= 3) {
           this.stop();
           sink?.({ type: 'error', sid: item.sid, code: 'online_failed' });
           break;
         }
+        await new Promise((r) => setTimeout(r, 400 * misses));
         continue;
       }
+      this.queue.shift();
       const fetchMs = Date.now() - t0;
       misses = 0;
       if (this.stopped) break;
