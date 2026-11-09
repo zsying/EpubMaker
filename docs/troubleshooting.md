@@ -18,6 +18,7 @@
 | `.epub` 双击打不开 | 用的是解压版 exe（没有注册表项） | 装 NSIS 版。关联来自 `application.Options.FileAssociations`，`main.go` 把命令行里的 `.epub` 排进 `QueueOpen` 并在窗口起来后导入 |
 | 运行 exe 报 `frontend not built (web/dist missing)` | 旧实现从磁盘读 `web/dist`，二进制移走就找不到 | 已改 `//go:embed all:frontend/dist`。构建时 `scripts/sync-frontend-dist.js` 把 `web/dist` 镜像到 `app/frontend/dist` |
 | `vite build` 中断 | 沙箱拦 `emptyOutDir` 的批量删除 | 已设 `emptyOutDir:false`；必要时手清 `web/dist` 里旧哈希残留 |
+| 打包后二维码一直转圈 / 某个 `assets/*.js` 404 | `emptyOutDir:false` 让旧包靠 `scripts/sync-frontend-dist.js` 清理，而它的"存活集合"只读根目录文件。`import('qrcode')` 拆出的 chunk 只被 `assets/index-*.js` 提到，于是被当垃圾删掉（`vite dev` 不清理，所以只在装机后暴露） | 清理必须从根文件出发**递归**扫 chunk 提到的 chunk；判据是打开 Wi-Fi 传书页有没有 404 |
 | 前端空白 / 满屏"后端未就绪" | 单独跑了 `npm run dev:web`：浏览器里没有宿主，`/wails/runtime.js` 是 404 | 用 `run.ps1 dev` / `build`。本应用无 HTTP，前端所有数据都走进程内绑定；只调样式时忽略数据报错 |
 
 ## 沙箱环境（WorkBuddy 预览时）

@@ -4864,16 +4864,26 @@ html[data-app-theme='midnight'] .turn-veil-band {
 }
 
 /* Wi-Fi 传书 page: switch + live address + QR + transfer counters. */
-.wifi-hero {
+/* Wi-Fi 传书 page: switch + QR + address in one card, so the whole thing fits
+   a 360×758 phone without scrolling. There used to be a hero card, a second
+   card and a row of stat boxes; the counters fell below the fold. */
+.wifi-card {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  margin: 12px 14px;
-  padding: 24px 18px 18px;
+  margin: 12px 14px 0;
+  padding: 18px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--panel);
+}
+
+/* Before it is running the page is one quiet offer: orb, one line of what will
+   happen, and the button that makes it happen. */
+.wifi-off {
+  gap: 10px;
+  padding-top: 26px;
+  padding-bottom: 22px;
   text-align: center;
 }
 
@@ -4881,23 +4891,55 @@ html[data-app-theme='midnight'] .turn-veil-band {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 54px;
-  height: 54px;
-  margin-bottom: 2px;
+  width: 52px;
+  height: 52px;
   color: var(--text-3);
   border: 1px solid var(--border);
   border-radius: 50%;
   background: var(--panel-2);
-  transition:
-    color 0.2s,
-    border-color 0.2s,
-    background 0.2s;
 }
 
-.wifi-orb.on {
-  color: var(--accent);
-  border-color: rgba(47, 107, 255, 0.3);
-  background: var(--accent-soft);
+.wifi-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wifi-desc {
+  max-width: 30em;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-3);
+}
+
+.wifi-toggle {
+  /* .btn is an inline-flex sized to its content; at width:100% the text
+     defaults to flex-start — center it and give the tap target real height. */
+  width: 100%;
+  height: auto;
+  min-height: 46px;
+  margin-top: 6px;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 16px;
+  font-size: 15px;
+  font-weight: 600;
+  border-radius: 12px;
+}
+
+.wifi-toggle svg {
+  flex: none;
+}
+
+/* Running: status on the left, the stop button on the right — no second state
+   line, the dot already says 传书中. */
+.wifi-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
 }
 
 .wifi-state {
@@ -4934,81 +4976,31 @@ html[data-app-theme='midnight'] .turn-veil-band {
   }
 }
 
-.wifi-desc {
-  margin: 6px 0 12px;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: var(--text-3);
-  text-align: left;
-}
-
-.wifi-toggle {
-  /* .btn is an inline-flex sized to its content; at width:100% the text
-     defaults to flex-start — center it and give the tap target real height. */
-  width: 100%;
-  height: auto;
-  min-height: 48px;
-  justify-content: center;
-  gap: 8px;
-  padding: 0 16px;
-  font-size: 15px;
-  font-weight: 600;
-  border-radius: 12px;
-  color: #fff;
-  background: var(--accent);
-  border-color: var(--accent);
-  transition:
-    transform 0.12s ease,
-    background 0.15s ease,
-    border-color 0.15s ease;
-}
-
-.wifi-toggle:hover:not(:disabled) {
-  background: #2559dd;
-  border-color: #2559dd;
-}
-
-.wifi-toggle.on:hover:not(:disabled) {
-  background: var(--panel-2);
-  border-color: var(--border-strong);
-}
-
-.wifi-toggle:active:not(:disabled) {
-  transform: scale(0.98);
-  background: #2559dd;
-  border-color: #2559dd;
-}
-
-.wifi-toggle.on {
+.wifi-stop {
+  /* .btn.sm is 26px — a comfortable mouse target, not a thumb one. */
+  flex: none;
+  height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+  border-radius: 9px;
   color: var(--text-2);
   background: var(--panel-2);
   border-color: var(--border-strong);
 }
 
-.wifi-toggle.on:active:not(:disabled) {
-  background: var(--fill);
-  transform: scale(0.98);
+.wifi-stop:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
-.wifi-toggle svg {
-  flex: none;
-}
-
-.wifi-live {
-  margin: 0 14px;
-  padding: 20px 16px 16px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--panel);
-}
-
+/* The QR is the one thing that has to be big enough to scan across a desk:
+   160px inside a white card that survives the dark theme too (a code needs its
+   white quiet zone whatever the page looks like). */
 .wifi-qr-card {
   position: relative;
-  padding: 12px;
+  width: 180px;
+  height: 180px;
+  margin-top: 14px;
+  padding: 10px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: #fff;
@@ -5017,78 +5009,87 @@ html[data-app-theme='midnight'] .turn-veil-band {
 
 .wifi-qr {
   display: block;
-  width: 168px;
-  height: 168px;
+  width: 160px;
+  height: 160px;
 }
 
 .wifi-qr-loading {
   position: absolute;
-  inset: 12px;
-  width: 168px;
-  height: 168px;
-  border-radius: 4px;
+  inset: 10px;
+  border-radius: 6px;
   background: var(--fill);
   animation: wifi-pulse 1.2s ease-in-out infinite;
 }
 
 .wifi-qr-label {
-  margin-top: 8px;
-  font-size: 11px;
+  margin-top: 10px;
+  font-size: 11.5px;
   color: var(--text-3);
   text-align: center;
 }
 
+.wifi-qr-label.failed {
+  color: var(--warn);
+}
+
 .wifi-url {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 8px 14px;
-  font-size: 15px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px 12px;
+  font-size: 14.5px;
   font-weight: 600;
   font-family: inherit;
   word-break: break-all;
   color: var(--accent);
   border: 1px dashed rgba(47, 107, 255, 0.35);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--accent-soft);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 
 .wifi-url:active {
-  transform: scale(0.98);
+  transform: scale(0.99);
 }
 
 .wifi-hint {
+  margin: 8px 0 0;
   font-size: 11.5px;
   color: var(--text-3);
+  text-align: center;
 }
 
+/* Counters as one line of chips rather than three tall boxes: they are a
+   footnote to the transfer, not the subject of the page. */
 .wifi-stats {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
   margin: 10px 14px 0;
 }
 
 .wifi-stat {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 13px 4px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 7px 11px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 999px;
   background: var(--panel);
+  font-size: 11.5px;
+  color: var(--text-3);
 }
 
 .wifi-stat strong {
-  font-size: 17px;
-}
-
-.wifi-stat span {
-  font-size: 11px;
-  color: var(--text-3);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .wifi-fails {
@@ -5100,6 +5101,15 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-size: 12px;
   color: var(--text-2);
   word-break: break-all;
+}
+
+/* A 1180px-wide card with a 160px QR floating in the middle of it looks like a
+   broken layout, and a left-aligned title over a centred card looks like two
+   columns. On a wide window the whole page keeps the phone's column width. */
+@media (min-width: 700px) {
+  .wifi-page {
+    max-width: 460px;
+  }
 }
 
 /* Bottom action sheets (per-book menu, import chooser). Only reachable from
