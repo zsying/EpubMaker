@@ -63,7 +63,9 @@ async function main() {
       thumbUrl: null,
       sourceName: null,
       chapterCount: 3,
-      tags: [],
+      // Two tags on the first three books: the card draws them, and a 76px
+      // card is exactly the width where they stop fitting.
+      tags: i <= 3 ? ['英文原版', '小说'] : [],
       shelfId: 'default',
       deletedAt: null,
       createdAt: '2026-01-01T00:00:00Z',
@@ -121,6 +123,24 @@ async function main() {
     return tops.filter((t) => Math.abs(t - first) < 4).length && top >= 0 ? tops.filter((t) => Math.abs(t - first) < 4).length : 0;
   };
 
+  const chipState = () =>
+    page.evaluate(() => {
+      const grid = document.querySelector('.grid');
+      const shown = [...grid.querySelectorAll('.book-tag')].filter(
+        (el) => el.getBoundingClientRect().width > 0,
+      );
+      const clipped = shown.filter((el) => el.scrollWidth > el.clientWidth + 1);
+      // Rendered chips only: the ones this density hides are still in the DOM,
+      // so counting nodes would report two on every card.
+      const perCard = [...grid.querySelectorAll('.book-card')].map(
+        (c) =>
+          [...c.querySelectorAll('.book-tag')].filter(
+            (el) => el.getBoundingClientRect().width > 0,
+          ).length,
+      );
+      return { shown: shown.length, clipped: clipped.length, maxPerCard: Math.max(0, ...perCard) };
+    });
+
   const openSheet = async () => {
     await page.locator('.lib-sort-toggle').tap();
     await page.waitForSelector('.sheet');
@@ -164,6 +184,12 @@ async function main() {
     merged.size === 3,
     `${merged.size} distinct spans of ${threeCards.length} cards`,
   );
+  const tags3 = await chipState();
+  check(
+    'three columns keeps one tag chip, unclipped',
+    tags3.shown > 0 && tags3.clipped === 0 && tags3.maxPerCard <= 1,
+    JSON.stringify(tags3),
+  );
 
   // C3 — a row full of narrower covers must still fit the screen.
   const fits = await page.evaluate(() => {
@@ -206,6 +232,18 @@ async function main() {
     !!titleFits && titleFits.tw > 0 && titleFits.tw <= titleFits.cw,
     JSON.stringify(titleFits),
   );
+  // A 76px card cannot hold two chips: they shrink (overflow:hidden makes a
+  // flex item's automatic minimum 0) and both end up as "英…" / "小…". One chip
+  // is the most that fits, so the row keeps the first and drops the rest --
+  // including the active filter's highlight, which is the reason the row is
+  // still drawn at this density at all.
+  const tags = await chipState();
+  check(
+    'four columns keeps one tag chip instead of clipping two to "英…"',
+    tags.shown > 0 && tags.clipped === 0 && tags.maxPerCard <= 1,
+    JSON.stringify(tags),
+  );
+
   await page.evaluate(() => document.querySelector('.sheet-mask')?.click());
   await page.waitForTimeout(200);
   await page.screenshot({ path: path.join(__sh, 'shelf-cols-3-four.png') });

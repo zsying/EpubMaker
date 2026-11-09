@@ -5339,6 +5339,16 @@ html[data-app-theme='midnight'] .turn-veil-band {
     font-size: 10.5px;
   }
 
+  /* One tag chip is all a narrower card can carry. Two would fit at 101px and
+     not at 76px, but the failure is not graceful: `overflow:hidden` makes a
+     flex item's automatic minimum 0, so both chips shrink and both become
+     "英…". Keep the first — it is still the row that lights up the active
+     filter — and drop the rest, +n counter included. */
+  .grid.cols-3 .book-tag:nth-child(n + 2),
+  .grid.cols-4 .book-tag:nth-child(n + 2) {
+    display: none;
+  }
+
   /* The five action buttons cannot fit under a half-width card: they open
      from the ⋯ instead. */
   .book-actions {
