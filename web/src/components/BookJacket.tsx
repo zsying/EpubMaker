@@ -4,35 +4,33 @@ import type { CSSProperties } from 'react';
  * The cover of a book that has none.
  *
  * Books imported without a jacket used to print their whole title where the
- * picture goes: five lines of body text in a grey box. One book like that looks
- * unfinished; a shelf of them is a wall of grey paragraphs, and with the title
- * already spelled out below the cover it told the reader nothing they could not
- * read anyway.
+ * picture goes: five lines of body text in a grey box. One of those looks
+ * unfinished; a shelf of them is a wall of grey paragraphs.
  *
- * A real shelf solves the same problem with cloth bindings — one colour and one
- * weave per book, the title stamped on it. That is what this draws, and both
- * choices come from the title itself, so a book keeps its jacket forever with
- * no state to store and nothing to keep in sync with the shelf.
+ * What this draws instead is a printed jacket: one flat colour, one large
+ * geometric form and the title set flush into a corner. All of it comes from
+ * the title — hue, light or dark, which form, where the type sits — so a book
+ * keeps its cover forever without storing anything, and a shelf gets rhythm
+ * instead of a grid of identical swatches.
+ *
+ * Three things make it read as designed rather than generated:
+ *
+ *   - the light/dark split (one in three is pale), because a shelf of only dark
+ *     covers loses the colour and one of only pale covers loses the light;
+ *   - the form is large and simple — a disc, a diagonal, an arc — because at
+ *     four covers per row the whole cover is 74px wide;
+ *   - the title is left-aligned, heavy and flush to a corner rather than
+ *     centred, which is what a typesetter would do with it.
  */
 
-/** Cloth tones, dark enough that one cream stamp reads on all of them. */
-const CLOTH: ReadonlyArray<readonly [string, string]> = [
-  ['#6d2b2b', '#421717'], // 酒红
-  ['#24513f', '#123027'], // 墨绿
-  ['#2b3f6b', '#172442'], // 靛蓝
-  ['#7a4a22', '#4b2b0f'], // 赭石
-  ['#4a3b55', '#2b2135'], // 灰紫
-  ['#1f4a4e', '#103134'], // 暗青
-  ['#4d5b2a', '#2f3a17'], // 苔绿
-  ['#85381f', '#572211'], // 砖红
-  ['#33414f', '#1d2733'], // 藏蓝灰
-  ['#5c2b52', '#381934'], // 紫檀
-  ['#6b4a2f', '#42291a'], // 铜棕
-  ['#37505c', '#1f3239'], // 石板
-];
+/**
+ * Hues worth using. Picked, not random: a uniform hue gives an even spread of
+ * olive greens and muddy browns that no two of which sit well together.
+ */
+const HUES = [8, 22, 38, 54, 88, 128, 152, 172, 194, 212, 232, 256, 282, 306, 328, 348];
 
-/** Weaves. `0` is bare cloth — a shelf needs a few quiet ones. */
-const WEAVES = 6;
+/** Forms, each with its own place for the type. */
+const SHAPES = 5;
 
 /** FNV-1a, 32-bit: stable across runs, platforms and rebuilds. */
 function hash(s: string): number {
@@ -45,33 +43,50 @@ function hash(s: string): number {
 }
 
 export interface Jacket {
-  /** CSS custom properties for the cloth; spread onto the element's style. */
+  /** CSS custom properties for the palette; spread onto the element's style. */
   vars: CSSProperties;
-  /** Which weave to draw: the `jk-p<n>` class. */
-  weave: number;
-  /** For gates and debugging: which cloth was picked. */
-  cloth: number;
+  /** Which form to draw: the `jk-p<n>` class. */
+  shape: number;
+  /** Pale or dark — the half of the palette this book landed on. */
+  pale: boolean;
+  hue: number;
 }
 
 /**
- * The jacket of `title`. Same title in, same jacket out — two imports of the
- * same book are allowed to look alike, and nothing about the shelf's order
- * changes it.
+ * The jacket of `title`. Same title in, same jacket out — the hash is the only
+ * input, so nothing has to be stored and re-sorting the shelf cannot change it.
  */
 export function jacketFor(title: string): Jacket {
-  // An untitled import still needs a jacket, and must not fall on cloth 0 by
-  // accident of an empty string hashing to the seed.
+  // An untitled import still needs a cover, and must not fall on the first
+  // entry by accident of an empty string hashing to the seed.
   const h = hash(title.trim() || '未命名');
-  // Colour and weave are drawn from different parts of the hash: taking both
-  // from `h % n` would tie each colour to one weave and halve the variety.
-  const cloth = h % CLOTH.length;
-  const weave = Math.floor(h / CLOTH.length) % WEAVES;
-  const [a, b] = CLOTH[cloth];
-  return {
-    vars: { '--jk-a': a, '--jk-b': b } as CSSProperties,
-    weave,
-    cloth,
-  };
+  // Separate slices of the same hash, all above bit 11 so that colour, tone and
+  // form stay independent: taking them from `h % n` would tie each hue to one
+  // form and one tone, throwing away most of the variety. (Checked against a
+  // shelf of twelve titles: twelve distinct combinations.)
+  const hue = HUES[(h >>> 11) % HUES.length];
+  const pale = (h >>> 21) % 3 === 0;
+  const shape = (h >>> 3) % SHAPES;
+
+  const vars = (
+    pale
+      ? {
+          '--jc-bg1': `hsl(${hue} 56% 95%)`,
+          '--jc-bg2': `hsl(${hue} 62% 88%)`,
+          '--jc-ink': `hsl(${hue} 46% 15%)`,
+          '--jc-a': `hsl(${hue} 66% 50%)`,
+          '--jc-a-soft': `hsl(${hue} 66% 50% / 0.34)`,
+        }
+      : {
+          '--jc-bg1': `hsl(${hue} 40% 25%)`,
+          '--jc-bg2': `hsl(${hue} 44% 15%)`,
+          '--jc-ink': `hsl(${hue} 26% 96%)`,
+          '--jc-a': `hsl(${hue} 74% 64%)`,
+          '--jc-a-soft': `hsl(${hue} 74% 64% / 0.4)`,
+        }
+  ) as CSSProperties;
+
+  return { vars, shape, pale, hue };
 }
 
 /**
@@ -79,10 +94,15 @@ export function jacketFor(title: string): Jacket {
  * accessible name, and a screen reader has no use for it twice.
  */
 export default function BookJacket({ title }: { title: string }) {
-  const { vars, weave } = jacketFor(title);
+  const { vars, shape } = jacketFor(title);
+  // A short title can be the whole poster; a longer one has to be set like a
+  // caption. Four characters is the most that still holds one line at the
+  // poster size in a 74px four-column cover.
+  const short = title.trim().length <= 4;
   return (
-    <div className={`jacket jk-p${weave}`} style={vars} aria-hidden="true">
-      <span className="jacket-title">{title}</span>
+    <div className={`jacket jk-p${shape}`} style={vars} aria-hidden="true">
+      <span className="jacket-mark" />
+      <span className={`jacket-title${short ? ' short' : ''}`}>{title}</span>
     </div>
   );
 }

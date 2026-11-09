@@ -701,80 +701,122 @@ a {
   display: block;
 }
 
-/* A book the shelf has no cover for still gets one: a cloth binding in a colour
-   and a weave picked from its title (BookJacket.tsx). Printed here rather than
-   drawn once as an image so it costs no bytes, no decode and no cache. */
+/* A book the shelf has no cover for still gets one: a printed jacket — a flat
+   colour, one large form, the title set into a corner (BookJacket.tsx). Drawn
+   here rather than shipped as an image so it costs no bytes, no decode and no
+   cache entry. */
 .jacket {
   position: absolute;
   inset: 0;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 14% 12%;
-  color: #f2e9d7;
-  background-image: linear-gradient(158deg, var(--jk-a), var(--jk-b));
+  flex-direction: column;
+  /* Default placement: bottom-left. Each form below moves the type to whichever
+     part of the cover it leaves empty. */
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 10% 11%;
+  overflow: hidden;
+  color: var(--jc-ink);
+  background: linear-gradient(162deg, var(--jc-bg1), var(--jc-bg2));
 }
 
-/* The blind-stamped frame of a cloth binding. */
+/* The form, on its own layer: the type has to land on flat colour, never on top
+   of the accent — at 74px wide there is no reading yellow on orange. */
 .jacket::before {
   content: '';
   position: absolute;
-  inset: 6%;
-  border: 1px solid rgba(242, 233, 215, 0.26);
+  inset: 0;
 }
 
-/* Five weaves, all of them at "barely there": the cloth carries the colour, the
-   texture only keeps a run of jackets from reading as flat swatches. `jk-p0`
-   is bare cloth and has no rule here. */
-.jacket.jk-p1 {
-  background-image:
-    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.055) 0 1px, transparent 1px 6px),
-    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+/* A rule in the accent colour above the title. It ties the type to the form,
+   and keeps a two-word title from looking dropped rather than placed. */
+.jacket-mark {
+  display: block;
+  width: 17cqw;
+  height: max(1.5px, 1.2cqw);
+  background: var(--jc-a);
+  margin-bottom: 9cqw;
 }
 
-.jacket.jk-p2 {
-  background-size: 7px 7px, auto;
-  background-image:
-    radial-gradient(rgba(255, 255, 255, 0.09) 0.5px, transparent 0.7px),
-    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+/* 1. A disc bleeding off the top-right corner; type in the bottom-left. */
+.jk-p0::before {
+  background: radial-gradient(circle at 86% 14%, var(--jc-a) 0 31cqw, transparent 31cqw);
 }
 
-.jacket.jk-p3 {
-  background-image:
-    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 5px),
-    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+/* 2. A diagonal split: the lower-right is the accent, the type sits above it.
+   The stop is at 62%, not halfway: the type may run to the last line and the
+   accent must not cut across the end of it. */
+.jk-p1 {
+  justify-content: flex-start;
 }
 
-.jacket.jk-p4 {
-  background-image:
-    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 9px),
-    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 9px),
-    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+.jk-p1::before {
+  background: linear-gradient(118deg, transparent 0 62%, var(--jc-a) 62%);
 }
 
-/* A shaft of light on the cloth, so a shelf of these has one thing that is not
-   a straight line. */
-.jacket.jk-p5 {
-  background-image:
-    radial-gradient(circle at 82% 10%, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0) 58%),
-    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+/* 3. An arc rising from the bottom edge; type along the top. */
+.jk-p2 {
+  justify-content: flex-start;
+}
+
+.jk-p2::before {
+  background: radial-gradient(circle at 50% 118%, var(--jc-a) 0 60cqw, transparent 60cqw);
+}
+
+/* 4. A bar down the left edge. The type starts where the bar ends — it is inset
+   rather than right-aligned, because a title long enough to fill the width
+   would otherwise run underneath the bar and lose its first word. */
+.jk-p3 {
+  padding-left: 31%;
+}
+
+.jk-p3::before {
+  background: linear-gradient(90deg, var(--jc-a) 0 20%, transparent 20%);
+}
+
+/* 5. A field of dots — the quietest form, and the only one with the type in the
+   middle: a shelf needs a few covers that say nothing loudly. */
+.jk-p4 {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.jk-p4 .jacket-mark {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.jk-p4::before {
+  background-image: radial-gradient(var(--jc-a-soft) 0 1.1cqw, transparent 1.4cqw);
+  background-size: 13cqw 13cqw;
 }
 
 .jacket-title {
-  font-family: var(--font-serif);
-  /* 10cqw is 17px on a two-column card and 7.6px at four, where the cover is
-     76px wide; the floor keeps it legible there instead of vanishing. */
-  font-size: clamp(8.5px, 10cqw, 17px);
-  line-height: 1.45;
-  letter-spacing: 0.05em;
-  text-align: center;
-  text-wrap: balance;
-  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.3);
-  /* Long titles end in an ellipsis rather than shrinking to nothing. */
+  font-family: var(--font);
+  font-weight: 700;
+  /* 10.5cqw is 16px on a two-column card and 7.8px at four, where the whole
+     cover is 74px wide; the floor keeps it readable there. */
+  font-size: clamp(9px, 10.5cqw, 17px);
+  line-height: 1.26;
+  letter-spacing: 0.01em;
+  text-wrap: pretty;
+  /* Three lines, not four: the type is anchored in one band of the cover and
+     the form lives in the other. A fourth line would reach into it — the card
+     body spells the whole title out anyway.
+     Longer titles end in an ellipsis rather than shrinking to nothing. */
   display: -webkit-box;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+/* A two-word title is the whole poster: set small in the corner of a 153px
+   cover it reads as dropped rather than placed. */
+.jacket-title.short {
+  font-size: clamp(11px, 16cqw, 28px);
+  line-height: 1.16;
+  letter-spacing: -0.005em;
 }
 
 .book-body {
@@ -5183,9 +5225,10 @@ html[data-app-theme='midnight'] .turn-veil-band {
   position: relative;
 }
 
-/* The same jacket the shelf draws, minus the type: 56px cannot hold a stamped
+/* The same jacket the shelf draws, minus the type: 56px cannot hold a printed
    title, and the title is in the field right above it. */
-.edit-cover .jacket-title {
+.edit-cover .jacket-title,
+.edit-cover .jacket-mark {
   display: none;
 }
 

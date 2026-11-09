@@ -2,13 +2,14 @@
 //
 // Books imported without a jacket used to print their whole title into the
 // cover box: five lines of body text on grey, one paragraph per card. The cover
-// is now a cloth binding — a colour and a weave picked from the title, with the
-// title stamped on it — so a shelf of them has colour and variety while still
-// saying which book is which.
+// is now a printed jacket — a flat colour, one large form, the title set into a
+// corner — with the colour, the form and the type's corner all drawn from the
+// title.
 //
 // What has to stay true: the choice is deterministic (a book keeps its jacket),
-// the colours actually vary across a shelf, and the stamped title never spills
-// out of the 76px-wide cover that four columns produce.
+// a shelf mixes pale and dark covers and more than one form, the type never
+// spills out of the 74px-wide cover that four columns produce, and it stays
+// readable on every colour the hash can produce.
 //
 // Run: node web/e2e/run.cjs shelf-jacket
 const __e2e = require('./e2e-paths.cjs');
@@ -22,7 +23,7 @@ const PHONE = { width: 360, height: 758 };
 // is tested without depending on the fixtures' covers.
 const PIXEL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1cAAAAASUVORK5CYII=';
-// Long, short and Latin titles: the three shapes the stamp has to survive.
+// Long, short and Latin titles: the shapes the type has to survive.
 const TITLES = [
   '邓小平时代',
   '三体',
@@ -111,48 +112,100 @@ async function main() {
   });
   page.on('pageerror', (e) => console.log('  [pageerror]', e.message));
 
-  /** Every jacket on screen, with the geometry the assertions need. */
+  /** Every jacket on screen, with the geometry and the colours the checks need. */
   const jackets = () =>
-    page.evaluate(() =>
-      [...document.querySelectorAll('.book-card')].map((card) => {
+    page.evaluate(() => {
+      // Resolve a CSS colour token to rgb without trusting any assumed format:
+      // the palette is hsl today, and the gate must not care.
+      const rgb = (css) => {
+        const d = document.createElement('div');
+        d.style.color = css;
+        document.body.appendChild(d);
+        const c = getComputedStyle(d).color;
+        d.remove();
+        const m = c.match(/[\d.]+/g) || [];
+        return m.slice(0, 3).map(Number);
+      };
+      const lum = ([r, g, b]) => {
+        const f = (v) => {
+          v /= 255;
+          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      };
+      const contrast = (a, b) => {
+        const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+        return (hi + 0.05) / (lo + 0.05);
+      };
+
+      return [...document.querySelectorAll('.book-card')].map((card) => {
         const j = card.querySelector('.jacket');
         const img = card.querySelector('.cover img');
-        const t = card.querySelector('.jacket-title');
-        if (!j) return { covered: !!img, hasImg: !!img };
+        if (!j) return { hasImg: !!img };
+        const t = j.querySelector('.jacket-title');
+        const mark = j.querySelector('.jacket-mark');
         const cr = card.querySelector('.cover').getBoundingClientRect();
-        const jr = j.getBoundingClientRect();
-        const tr = t ? t.getBoundingClientRect() : null;
+        const tr = t.getBoundingClientRect();
+        const laidHeight = () => {
+          const r = document.createRange();
+          r.selectNodeContents(t);
+          return r.getBoundingClientRect().height;
+        };
         const cs = getComputedStyle(j);
+        const raw = (n) => cs.getPropertyValue(n).trim();
+        const ink = rgb(raw('--jc-ink'));
+        const bg1 = rgb(raw('--jc-bg1'));
+        const bg2 = rgb(raw('--jc-bg2'));
         return {
           hasImg: !!img,
-          weave: [...j.classList].find((c) => c.startsWith('jk-p')) ?? '',
-          cloth: cs.getPropertyValue('--jk-a').trim(),
-          bg: cs.backgroundImage,
-          ink: cs.color,
-          title: t ? t.textContent : '',
-          font: t ? parseFloat(getComputedStyle(t).fontSize) : 0,
-          // The stamp must sit inside both the cover and its frame, and the
-          // title must not be clipped by the 4-line clamp on short cards.
-          inside: tr ? tr.top >= cr.top - 1 && tr.bottom <= cr.bottom + 1 && tr.left >= cr.left - 1 && tr.right <= cr.right + 1 : false,
-          overflow: t ? t.scrollHeight - t.clientHeight : 0,
-          frame: getComputedStyle(j, '::before').borderTopWidth,
+          shape: [...j.classList].find((c) => /^jk-p\d$/.test(c)) ?? '',
+          hue: raw('--jc-a'),
+          // How light the cover itself is: the only honest way to tell a pale
+          // jacket from a dark one (both have high contrast with their ink).
+          bgLum: Math.round(lum(bg1) * 100) / 100,
+          // The worse of the two stops: the gradient runs bg1 → bg2 and the type
+          // may sit at either end of it.
+          contrast: Math.min(contrast(ink, bg1), contrast(ink, bg2)),
+          title: t.textContent,
+          font: parseFloat(getComputedStyle(t).fontSize),
+          // How much of the cover the type block takes: the form lives in the
+          // other band, so this is the number that keeps them apart.
+          typeShare: Math.round(((tr.height / cr.height) * 1000)) / 1000,
+          inside: tr.top >= cr.top - 1 && tr.bottom <= cr.bottom + 1 && tr.left >= cr.left - 1 && tr.right <= cr.right + 1,
+          // A Range measures the glyph box, not the line box, so lines are
+          // counted against the line-height. Three is the clamp: a title with
+          // more of them is meant to ellipsize, one with fewer must show in
+          // full — which is what `clipped` checks.
+          lines: Math.round(laidHeight() / (parseFloat(getComputedStyle(t).lineHeight) || 1)),
+          clipped: (() => {
+            const lh = parseFloat(getComputedStyle(t).lineHeight) || 1;
+            const lines = Math.round(laidHeight() / lh);
+            return t.clientHeight + 1.5 < Math.min(lines, 3) * lh;
+          })(),
+          mark: mark ? Math.round(mark.getBoundingClientRect().height) : 0,
+          markColor: mark ? getComputedStyle(mark).backgroundColor : '',
           coverW: Math.round(cr.width),
+          coverH: Math.round(cr.height),
         };
-      }),
-    );
+      });
+    });
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.book-card');
   await page.waitForTimeout(400);
 
   const first = await jackets();
-  console.log('  [measure]', JSON.stringify(first.map((j) => [j.cloth, j.weave, j.font, j.overflow])));
-  check('every coverless book has a jacket', first.filter((j) => !j.hasImg).length === 11, `${first.length} cards`);
+  const bare = first.filter((j) => !j.hasImg);
+  console.log(
+    '  [measure]',
+    JSON.stringify(bare.map((j) => ({ s: j.shape, c: j.hue, k: +j.contrast.toFixed(1), f: j.font }))),
+  );
+  check('every coverless book has a jacket', bare.length === 11, `${first.length} cards`);
   check('a book with a cover still draws the image', first.filter((j) => j.hasImg).length === 1, '');
   check(
     'the jacket carries the title',
-    first.filter((j) => !j.hasImg).every((j) => j.title && TITLES.includes(j.title)),
-    JSON.stringify(first.filter((j) => !j.hasImg).map((j) => j.title).slice(0, 3)),
+    bare.every((j) => j.title && TITLES.includes(j.title)),
+    JSON.stringify(bare.map((j) => j.title).slice(0, 3)),
   );
   check(
     'no card falls back to the old grey paragraph',
@@ -160,41 +213,51 @@ async function main() {
     '',
   );
 
-  const cloths = new Set(first.filter((j) => !j.hasImg).map((j) => j.cloth));
-  const weaves = new Set(first.filter((j) => !j.hasImg).map((j) => j.weave));
-  check('the cloth colours actually vary across a shelf', cloths.size >= 5, `${cloths.size} colours`);
-  check('so do the weaves', weaves.size >= 3, `${[...weaves].join(' ')}`);
+  const hues = new Set(bare.map((j) => j.hue));
+  const shapes = new Set(bare.map((j) => j.shape));
+  check('the colours vary across a shelf', hues.size >= 6, `${hues.size} palettes`);
+  check('more than one form is in use', shapes.size >= 3, [...shapes].join(' '));
+  const pale = bare.filter((j) => j.bgLum > 0.5).length;
   check(
-    'the stamped title sits inside the cover',
-    first.filter((j) => !j.hasImg).every((j) => j.inside),
-    '',
+    'the shelf mixes pale and dark covers',
+    pale >= 2 && pale <= bare.length - 2,
+    `${pale} pale / ${bare.length - pale} dark`,
   );
   check(
-    'and is not clipped by the line clamp',
-    first.filter((j) => !j.hasImg).every((j) => j.overflow <= 1),
-    JSON.stringify(first.filter((j) => j.overflow > 1).map((j) => j.title)),
+    'the title stays readable on every palette (4.5:1)',
+    bare.every((j) => j.contrast >= 4.5),
+    `min ${Math.min(...bare.map((j) => j.contrast)).toFixed(1)}:1`,
   );
   check(
-    'the frame is drawn',
-    first.filter((j) => !j.hasImg).every((j) => parseFloat(j.frame) >= 1),
-    first.find((j) => !j.hasImg)?.frame ?? '',
+    'the accent rule is drawn above the title',
+    bare.every((j) => j.mark >= 1 && j.markColor !== 'rgba(0, 0, 0, 0)'),
+    `${bare[0].mark}px`,
   );
-  const inks = new Set(first.filter((j) => !j.hasImg).map((j) => j.ink));
-  check('one ink for every cloth', inks.size === 1, [...inks].join(' '));
-  check('two per row is a 170px-wide cover', first.find((j) => !j.hasImg).coverW > 140, String(first.find((j) => !j.hasImg).coverW));
+  check('the title sits inside the cover', bare.every((j) => j.inside), '');
+  check(
+    'the type keeps to its band of the cover',
+    bare.every((j) => j.typeShare <= 0.5),
+    `max ${Math.max(...bare.map((j) => j.typeShare))}`,
+  );
+  check(
+    'a title that fits is not clipped',
+    bare.filter((j) => j.title.length <= 4).every((j) => !j.clipped),
+    JSON.stringify(bare.filter((j) => j.title.length <= 4 && j.clipped).map((j) => `${j.title} ${j.lines}行`)),
+  );
+  check('two per row is a 150px-wide cover', bare[0].coverW > 140, `${bare[0].coverW}×${bare[0].coverH}`);
   await page.screenshot({ path: path.join(__sh, 'shelf-jacket-1-two.png') });
 
   // The same book must come back to the same jacket: nothing stores the choice,
   // so it is the hash alone.
-  const before = first.map((j) => [j.cloth, j.weave].join('/'));
+  const before = first.map((j) => [j.hue, j.shape].join('/'));
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.book-card');
   await page.waitForTimeout(400);
-  const after = (await jackets()).map((j) => [j.cloth, j.weave].join('/'));
+  const after = (await jackets()).map((j) => [j.hue, j.shape].join('/'));
   check('a book keeps its jacket across a reload', JSON.stringify(before) === JSON.stringify(after), '');
 
-  // Four columns is the tightest cover and the one that used to be a wall of
-  // grey: 76px wide, so the type has to step down with it.
+  // Four columns is the tightest cover: 74px wide, so the type has to step down
+  // with it and the form still has to read as a form.
   await page.locator('.lib-sort-toggle').tap();
   await page.waitForSelector('.sheet');
   await page.waitForTimeout(200);
@@ -208,35 +271,46 @@ async function main() {
   await page.waitForTimeout(300);
 
   const four = await jackets();
-  const f0 = four.find((j) => !j.hasImg);
-  console.log('  [measure] 4 列', JSON.stringify(four.map((j) => [j.coverW, j.font, j.overflow])));
-  check('four per row still stamps the title', four.filter((j) => !j.hasImg).every((j) => j.title), '');
+  const f4 = four.filter((j) => !j.hasImg);
+  const long4 = f4.filter((j) => j.title.trim().length > 4);
+  const short4 = f4.filter((j) => j.title.trim().length <= 4);
+  console.log(
+    '  [measure] 4 列',
+    JSON.stringify(f4.map((j) => ({ w: j.coverW, f: j.font, t: j.typeShare }))),
+  );
   check(
     'the type steps down with the cover',
-    f0.font < first.find((j) => !j.hasImg).font &&
-      four.filter((j) => !j.hasImg).every((j) => j.font === f0.font),
-    `${first.find((j) => !j.hasImg).font}px → ${f0.font}px at ${f0.coverW}px`,
+    long4.every((j) => j.font === long4[0].font) && long4[0].font < bare[0].font,
+    `${bare[0].font}px → ${long4[0].font}px at ${long4[0].coverW}px`,
   );
-  check('and stays legible', f0.font >= 8, `${f0.font}px`);
+  check('and stays legible', long4[0].font >= 9, `${long4[0].font}px`);
   check(
-    'a four-column jacket keeps its title inside',
-    four.filter((j) => !j.hasImg).every((j) => j.inside),
-    '',
+    'a short title is still set large',
+    short4.length >= 2 && short4.every((j) => j.font > long4[0].font),
+    `${short4[0].font}px vs ${long4[0].font}px`,
   );
+  check('a four-column jacket keeps its title inside', f4.every((j) => j.inside), '');
+  check(
+    'still readable at four per row',
+    f4.every((j) => j.contrast >= 4.5),
+    `min ${Math.min(...f4.map((j) => j.contrast)).toFixed(1)}:1`,
+  );
+  check('the forms survive the small cover', new Set(f4.map((j) => j.shape)).size >= 3, [...new Set(f4.map((j) => j.shape))].join(' '));
   const fits = await page.evaluate(() => {
     const sc = document.querySelector('.lib-scroll');
     return (sc ? sc.scrollWidth - sc.clientWidth : 0) + (document.documentElement.scrollWidth - document.documentElement.clientWidth);
   });
-  check('the stamp does not push the page sideways', fits <= 0, String(fits));
+  check('the jacket does not push the page sideways', fits <= 0, String(fits));
   await page.screenshot({ path: path.join(__sh, 'shelf-jacket-2-four.png') });
 
-  // Dark theme: the cloth must stay a jacket, not a hole in the panel.
+  // Dark theme: the pale jackets must not turn into holes in the panel, and the
+  // dark ones must not disappear into it.
   await page.evaluate(() => localStorage.setItem('epubmaker.appTheme', 'dark'));
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.book-card');
   await page.waitForTimeout(400);
-  const dark = (await jackets()).find((j) => !j.hasImg);
-  check('the jacket survives the dark theme', !!dark && dark.cloth !== '', dark ? dark.cloth : '');
+  const dark = (await jackets()).filter((j) => !j.hasImg);
+  check('the jacket survives the dark theme', dark.every((j) => j.title && j.contrast >= 4.5), '');
   await page.screenshot({ path: path.join(__sh, 'shelf-jacket-3-dark.png') });
 
   const failed = results.filter((r) => !r.ok);
