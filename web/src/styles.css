@@ -865,6 +865,9 @@ a {
 }
 
 .book-progress {
+  /* `margin-left: auto` rather than relying on the author span to push it: a
+     book with no author line still shows its badge at the row's end. */
+  margin-left: auto;
   flex: 0 0 auto;
   font-size: 11px;
   font-weight: 600;

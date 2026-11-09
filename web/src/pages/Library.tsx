@@ -88,6 +88,23 @@ function sameShelf(a: Book[], b: Book[]): boolean {
   return true;
 }
 
+/**
+ * The author a card should print, or nothing.
+ *
+ * Two different things arrive here as "no author": an empty field, and the
+ * placeholder a converter leaves behind when the file had no `dc:creator`
+ * ("Unknown" out of a calibre export, "N/A" out of a scraped one). Printing
+ * either is worse than printing nothing — the title and the jacket already fill
+ * the card, and "Unknown" reads as a bug rather than as a book without a name on
+ * the cover.
+ */
+const NO_AUTHOR = new Set(['unknown', 'unknown author', 'n/a', 'na', 'null', 'none', '-']);
+
+function authorName(author: string | undefined): string {
+  const a = (author ?? '').trim();
+  return NO_AUTHOR.has(a.toLowerCase()) ? '' : a;
+}
+
 /* ---- shelf ordering + paging (phone) ---- */
 
 const SORT_KEY = 'epubmaker.shelfSort';
@@ -1338,6 +1355,7 @@ export default function Library() {
             {visibleBooks.map((b) => {
               const pct = progress[b.id];
               const pctLabel = pct > 0 ? `${Math.min(100, Math.round(pct * 100))}%` : null;
+              const author = authorName(b.author);
               return (
                 <div
                   className={`book-card${pressedBook === b.id ? ' pressing' : ''}${
@@ -1380,12 +1398,15 @@ export default function Library() {
                     <div className="book-title" title={b.title}>
                       {b.title}
                     </div>
-                    <div className="book-meta book-meta-row">
-                      <span className="book-author">{b.author || '未知作者'}</span>
-                      {/* The badge is fixed-size and sits at the line's end; the
-                          author span shrinks instead of ever covering it. */}
-                      {pctLabel && <span className="book-progress">{pctLabel}</span>}
-                    </div>
+                    {/* A book with no author gets no author line — not a stand-in
+                        like 未知作者 either, which is why the row is conditional
+                        as a whole. The progress badge stays, pinned right. */}
+                    {(author || pctLabel) && (
+                      <div className="book-meta book-meta-row">
+                        {author && <span className="book-author">{author}</span>}
+                        {pctLabel && <span className="book-progress">{pctLabel}</span>}
+                      </div>
+                    )}
                     {(b.tags?.length ?? 0) > 0 && (
                       <div className="book-tags">
                         {/* Two chips fit the card body; the rest collapse into
