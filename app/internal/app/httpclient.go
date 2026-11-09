@@ -3,6 +3,8 @@ package app
 import (
 	"net/http"
 	"time"
+
+	"epubmaker-desktop/internal/netx"
 )
 
 // One client for the two one-shot downloads the reader can trigger from the Me
@@ -19,6 +21,7 @@ var downloadTimeout = 10 * time.Minute
 
 func downloadHTTPClient() *http.Client {
 	// A fresh client per download: each one is a single request, and a client
-	// carries its Timeout, which a shared one could not vary per call.
-	return &http.Client{Timeout: downloadTimeout}
+	// carries its Timeout, which a shared one could not vary per call. The
+	// transport underneath is shared, and prefers IPv4 (see internal/netx).
+	return &http.Client{Timeout: downloadTimeout, Transport: netx.Transport(false)}
 }

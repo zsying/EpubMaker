@@ -26,6 +26,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"epubmaker-desktop/internal/netx"
 )
 
 // chatPath is appended to a base URL that does not already name the endpoint.
@@ -111,7 +113,7 @@ type Client struct {
 func NewClient(cfg Config) *Client {
 	return &Client{
 		cfg:         cfg,
-		http:        &http.Client{},
+		http:        &http.Client{Transport: netx.Transport(false)},
 		timeout:     timeoutFor(cfg.BaseURL),
 		temperature: 0.2, // low: these prompts pick from given material, not invent
 		maxTokens:   AnswerTokensFor(cfg.ContextWindow()),

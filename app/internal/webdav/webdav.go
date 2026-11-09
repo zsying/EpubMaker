@@ -5,7 +5,6 @@ package webdav
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 
 	"epubmaker-desktop/internal/config"
 	"epubmaker-desktop/internal/epub"
+	"epubmaker-desktop/internal/netx"
 	"epubmaker-desktop/internal/storage"
 )
 
@@ -230,13 +230,12 @@ var (
 )
 
 // Transports are shared so connections are reused: the insecure one used to be
-// built per request, which was one TLS handshake per file.
+// built per request, which was one TLS handshake per file. They also prefer
+// IPv4 out of netx, which is why a sync no longer dies with "connection reset
+// by peer" on a mobile route that resets the TLS hello.
 var (
-	plainTransport    = &http.Transport{Proxy: http.ProxyFromEnvironment}
-	insecureTransport = &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	}
+	plainTransport    = netx.Transport(false)
+	insecureTransport = netx.Transport(true)
 )
 
 func httpClient(conn Connection, timeout time.Duration) *http.Client {
