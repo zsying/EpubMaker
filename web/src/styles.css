@@ -689,6 +689,9 @@ a {
   place-items: center;
   overflow: hidden;
   position: relative;
+  /* The jacket's type is sized in cqw, i.e. against this box: the card is 170px
+     wide at two per row and 76px at four, and one font size cannot serve both. */
+  container-type: inline-size;
 }
 
 .cover img {
@@ -698,17 +701,80 @@ a {
   display: block;
 }
 
-.cover .placeholder {
+/* A book the shelf has no cover for still gets one: a cloth binding in a colour
+   and a weave picked from its title (BookJacket.tsx). Printed here rather than
+   drawn once as an image so it costs no bytes, no decode and no cache. */
+.jacket {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14% 12%;
+  color: #f2e9d7;
+  background-image: linear-gradient(158deg, var(--jk-a), var(--jk-b));
+}
+
+/* The blind-stamped frame of a cloth binding. */
+.jacket::before {
+  content: '';
+  position: absolute;
+  inset: 6%;
+  border: 1px solid rgba(242, 233, 215, 0.26);
+}
+
+/* Five weaves, all of them at "barely there": the cloth carries the colour, the
+   texture only keeps a run of jackets from reading as flat swatches. `jk-p0`
+   is bare cloth and has no rule here. */
+.jacket.jk-p1 {
+  background-image:
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.055) 0 1px, transparent 1px 6px),
+    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+}
+
+.jacket.jk-p2 {
+  background-size: 7px 7px, auto;
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.09) 0.5px, transparent 0.7px),
+    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+}
+
+.jacket.jk-p3 {
+  background-image:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 5px),
+    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+}
+
+.jacket.jk-p4 {
+  background-image:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 9px),
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 9px),
+    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+}
+
+/* A shaft of light on the cloth, so a shelf of these has one thing that is not
+   a straight line. */
+.jacket.jk-p5 {
+  background-image:
+    radial-gradient(circle at 82% 10%, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0) 58%),
+    linear-gradient(158deg, var(--jk-a), var(--jk-b));
+}
+
+.jacket-title {
   font-family: var(--font-serif);
-  font-size: 15px;
-  color: #7c869a;
-  padding: 14px;
+  /* 10cqw is 17px on a two-column card and 7.6px at four, where the cover is
+     76px wide; the floor keeps it legible there instead of vanishing. */
+  font-size: clamp(8.5px, 10cqw, 17px);
+  line-height: 1.45;
+  letter-spacing: 0.05em;
   text-align: center;
-  line-height: 1.5;
-  overflow: hidden;
+  text-wrap: balance;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.3);
+  /* Long titles end in an ellipsis rather than shrinking to nothing. */
   display: -webkit-box;
-  -webkit-line-clamp: 5;
+  -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .book-body {
@@ -5114,6 +5180,13 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-size: 16px;
   color: #7c869a;
   flex: 0 0 auto;
+  position: relative;
+}
+
+/* The same jacket the shelf draws, minus the type: 56px cannot hold a stamped
+   title, and the title is in the field right above it. */
+.edit-cover .jacket-title {
+  display: none;
 }
 
 .edit-cover img {

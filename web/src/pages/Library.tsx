@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useBackClose } from '../backNav';
+import BookJacket from '../components/BookJacket';
 import { api, Book, DictStatus, isDesktopHost, pickEpubFiles, pickImageFile, Shelf } from '../api';
 import { isTouchPrimary, prefersReducedMotion } from '../device';
 import { exportBookToHost } from '../exportEpub';
@@ -1370,7 +1371,9 @@ export default function Library() {
                         decoding="async"
                       />
                     ) : (
-                      <div className="placeholder">{b.title}</div>
+                      // No jacket in the file: draw a cloth binding from the
+                      // title rather than printing the title as the picture.
+                      <BookJacket title={b.title} />
                     )}
                   </div>
                   <div className="book-body">
@@ -1883,7 +1886,7 @@ export default function Library() {
                 {editBook.thumbUrl || editBook.coverUrl ? (
                   <img src={editBook.thumbUrl || editBook.coverUrl!} alt="" />
                 ) : (
-                  <span>{editBook.title.slice(0, 2)}</span>
+                  <BookJacket title={editBook.title} />
                 )}
               </div>
               <button className="btn ghost" disabled={editBusy} onClick={() => void changeCover()}>
