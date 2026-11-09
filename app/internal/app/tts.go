@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -116,9 +117,7 @@ func (b *Backend) TtsEdge(text, voice string, rate float64) (out string, err err
 
 	conn, _, err := websocket.Dial(ctx, edgeURL(), &websocket.DialOptions{
 		HTTPHeader: edgeHeaders(),
-		// ProxyFromEnvironment so a desktop behind a proxy works; a phone has
-		// none set and connects directly.
-		HTTPClient: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
+		HTTPClient: edgeClient(),
 	})
 	if err != nil {
 		return "", fmt.Errorf("连接语音服务失败: %w", err)
@@ -187,6 +186,50 @@ func edgeHeaders() http.Header {
 	h.Set("Accept-Encoding", "gzip, deflate, br")
 	h.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	return h
+}
+
+// edgeClient is what the read-aloud handshake dials through. ProxyFromEnvironment
+// so a desktop behind a proxy works; a phone has none set and connects directly.
+func edgeClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:       http.ProxyFromEnvironment,
+			DialContext: edgeDialContext,
+		},
+	}
+}
+
+// edgeDialContext connects over IPv4 first, and falls back to whatever the
+// caller asked for.
+//
+// The failure this exists for is not a slow network. On a China Telecom mobile
+// route the IPv6 connection to speech.platform.bing.com is *accepted* and then
+// reset during the TLS hello, ~200ms in:
+//
+//	read tcp [240e:46d:…]:53174->[2620:1ec:33:1::10]:443: read: connection reset by peer
+//
+// Go's Happy Eyeballs will not retry that on IPv4: it only races the two families
+// while the connection is being made, and this one got made. From the reader's
+// side the sentence simply never arrives, and two of those in a row pause the
+// session — which reads as "the online voice broke", never as a network fault.
+//
+// The dial is the only place that decision can be made, so it is made here: IPv4
+// when the host publishes an A record, the caller's network otherwise (an
+// IPv6-only device, or a host with only AAAA). Do not "simplify" this back to a
+// plain transport — the failure it prevents cannot be reproduced on a desktop
+// with no IPv6 route, so no local test would ever notice.
+func edgeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp4", addr)
+	if err == nil {
+		return conn, nil
+	}
+	// A cancelled context is not a reason to spend a second timeout on a family
+	// that was not asked for; an IPv6-only path is the whole reason to try.
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	return d.DialContext(ctx, network, addr)
 }
 
 func edgeStamp() string {

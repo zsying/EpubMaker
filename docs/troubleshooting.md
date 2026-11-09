@@ -53,6 +53,12 @@
 | 手机上切换到滚动模式后，点屏幕两侧半天开不出菜单 | 这是**刻意**的：滚动模式只有中间 1/3 开合工具条（滑动时点按常是尾巴，全屏弹菜单像 bug） | 别"修"成全屏可点；差异只允许存在于 `routeTap` 内部那一个谓词里 |
 | 按 Home 切走或直接关掉后重开，阅读位置退回到上一次落库的那一页 | 落库是防抖的（分页 600ms、滚动 800ms），而手机**切到后台的瞬间就冻结 WebView**，计时器等不到 | 两个模式都补 `pagehide` + `visibilitychange`（仅 `hidden`）立刻写一次；写入读的是屏上位置，所以监听器里必须同步算，别 await 任何东西。门禁 `progress-hide.cjs` |
 
+## 听书
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 在线音色听了一会儿报「在线音色请求失败」，日志里是 `连接语音服务失败 … read tcp [240e:…]->[2620:1ec:33:1::10]:443: read: connection reset by peer` | 不是 token 过期：`Sec-MS-GEC` 每句现算（5 分钟一桶，`edge_token.go`），真被拒是 `expected handshake response status code 101 but got 403`。这是手机走 **IPv6** 到 `speech.platform.bing.com`：TCP 连上了、TLS hello 被重置（~200ms）。Go 的 Happy Eyeballs 只在**建连**阶段换族，连上了就不再退回 IPv4 | 握手 IPv4 优先、失败再退回原族：`edgeDialContext`（`app/internal/app/tts.go`）。门禁 `tts_dial_test.go` 两条（v4 优先 / v6-only 仍能连）。别"简化"回裸 `http.Transport`——台式机没有 v6 路由，本地永远复现不出来 |
+
 ## 数据与解析
 
 | 现象 | 原因 | 处理 |
