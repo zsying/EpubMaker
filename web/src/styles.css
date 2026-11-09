@@ -5312,6 +5312,33 @@ html[data-app-theme='midnight'] .turn-veil-band {
     gap: 10px;
   }
 
+  /* Density from 排序与视图 replaces that count. The gutter narrows with it so
+     the covers keep the width rather than the gaps. */
+  .grid.cols-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .grid.cols-4 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  /* A ~72px card cannot carry the two-line 13.5px title it was designed for:
+     the type steps down and the body loses its 12px gutters, or four columns
+     reads as four columns of ellipses. */
+  .grid.cols-4 .book-body {
+    padding: 8px 7px 9px;
+    gap: 2px;
+  }
+  .grid.cols-4 .book-title {
+    font-size: 11.5px;
+    line-height: 1.35;
+  }
+  .grid.cols-4 .book-meta,
+  .grid.cols-4 .book-progress {
+    font-size: 10.5px;
+  }
+
   /* The five action buttons cannot fit under a half-width card: they open
      from the ⋯ instead. */
   .book-actions {
@@ -5377,11 +5404,28 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-weight: 600;
 }
 
-/* Small section label between the sort keys and the 顺序/倒序 row. */
-.sheet-dir-label {
+/* Small section label inside a sheet, above a group of choices: 方向, 每行显示. */
+.sheet-label {
   padding: 10px 16px 4px;
   font-size: 12px;
   color: var(--text-3);
+}
+
+/* Density chips: a row of pills under their label, dividing the width so each
+   is a full thumb target. They stay in the sheet while the grid behind it
+   re-lays out, so 3 and 4 can be compared in place. */
+.sheet-cols {
+  display: flex;
+  gap: 8px;
+  padding: 4px 16px 14px;
+}
+
+.sheet-cols .sheet-col-chip {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8px 0;
+  text-align: center;
+  font-size: 13.5px;
 }
 
 /* ------------------------------ mobile reader chrome ------------------------------

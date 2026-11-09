@@ -111,6 +111,35 @@ const DEFAULT_DIR: Record<ShelfSort, SortDir> = {
   created: 'desc',
 };
 
+/* ---- shelf density ---- */
+
+/**
+ * How many covers a row holds, or null for 自动.
+ *
+ * Stored as the count itself: an absent key means "never chosen", so a later
+ * change to the shipped layout can reach everyone who never opened the sheet.
+ *
+ * Only the phone layout reads it (`grid.cols-N` in styles.css). The desktop
+ * grid is `auto-fill minmax(210px, 1fr)` — its count follows the window, which
+ * is the right answer there — while a phone has exactly one width, so fitting
+ * more covers on it can only be a decision. A number picked on a 390px screen
+ * must not travel to a 1400px window where it would paint three enormous
+ * covers.
+ */
+const COLS_KEY = 'epubmaker.shelfCols';
+type ShelfCols = 2 | 3 | 4;
+const COLS_OPTIONS: Array<{ id: ShelfCols | null; label: string }> = [
+  { id: null, label: '自动' },
+  { id: 2, label: '2' },
+  { id: 3, label: '3' },
+  { id: 4, label: '4' },
+];
+
+function storedCols(): ShelfCols | null {
+  const v = Number(localStorage.getItem(COLS_KEY));
+  return v === 2 || v === 3 || v === 4 ? v : null;
+}
+
 // How many cards render before the reader has to scroll for more. The backend
 // returns the whole shelf in one query (local SQLite), so paging is purely a
 // rendering budget: 30 covers as base64 data URLs is real decode work, and a
@@ -231,6 +260,13 @@ export default function Library() {
   const [touch] = useState(isTouchPrimary);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   useEffect(() => localStorage.setItem(SORT_KEY, sort), [sort]);
+  // Covers per row. Removed, not stored as "auto", when 自动 is picked: the
+  // absence of the key is what lets a changed default reach everyone.
+  const [cols, setCols] = useState<ShelfCols | null>(storedCols);
+  useEffect(() => {
+    if (cols === null) localStorage.removeItem(COLS_KEY);
+    else localStorage.setItem(COLS_KEY, String(cols));
+  }, [cols]);
 
   // Ordering is a display concern: the backend returns the shelf in its own
   // order (默认), everything else sorts client-side. localeCompare with the
@@ -1285,7 +1321,7 @@ export default function Library() {
             </p>
           </div>
         ) : (
-          <div className="grid">
+          <div className={`grid${cols ? ` cols-${cols}` : ''}`}>
             {visibleBooks.map((b) => {
               const pct = progress[b.id];
               const pctLabel = pct > 0 ? `${Math.min(100, Math.round(pct * 100))}%` : null;
@@ -1657,13 +1693,15 @@ export default function Library() {
         </div>
       )}
 
-      {/* Shelf ordering. Persisted; the phone reaches it from the header
-          sort icon. Picking a key resets to its natural direction; the
-          方向 row flips 顺序/倒序 and stays open so the ✓ is visible. */}
+      {/* Shelf ordering and density. Persisted; the phone reaches it from the
+          header sort icon. Picking a key resets to its natural direction; the
+          方向 row flips 顺序/倒序 and stays open so the ✓ is visible. Density
+          lives here rather than behind a fourth header icon — the header has
+          no room at 360px, and "how the shelf is laid out" is one question. */}
       {sortOpen && (
         <div className="sheet-mask" onClick={() => setSortOpen(false)}>
           <div className="sheet" role="menu" onClick={(e) => e.stopPropagation()}>
-            <div className="sheet-title">排序方式</div>
+            <div className="sheet-title">排序与视图</div>
             {SORT_OPTIONS.map((o) => (
               <button
                 key={o.id}
@@ -1684,7 +1722,7 @@ export default function Library() {
             ))}
             {sort !== 'default' && (
               <>
-                <div className="sheet-dir-label">方向</div>
+                <div className="sheet-label">方向</div>
                 {(
                   [
                     { id: 'asc', label: '顺序' },
@@ -1702,6 +1740,22 @@ export default function Library() {
                 ))}
               </>
             )}
+            {/* Density applies on the tap and the sheet stays open: the grid
+                above the sheet is the preview, so closing it would mean
+                reopening it to compare 3 against 4. */}
+            <div className="sheet-label">每行显示</div>
+            <div className="sheet-cols" role="group" aria-label="每行显示的书本数量">
+              {COLS_OPTIONS.map((o) => (
+                <button
+                  key={o.label}
+                  className={`lib-tag-chip sheet-col-chip${cols === o.id ? ' on' : ''}`}
+                  aria-pressed={cols === o.id}
+                  onClick={() => setCols(o.id)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
             <button className="sheet-item cancel" onClick={() => setSortOpen(false)}>
               取消
             </button>
