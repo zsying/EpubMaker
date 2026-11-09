@@ -144,7 +144,16 @@ function storedCols(): ShelfCols | null {
 // returns the whole shelf in one query (local SQLite), so paging is purely a
 // rendering budget: 30 covers as base64 data URLs is real decode work, and a
 // phone should not pay it up front.
-const PAGE_SIZE = 12;
+//
+// The budget is a screenful of rows, not a fixed card count. At four covers per
+// row a flat 12 is three rows — under one screen — so the sentinel fires again
+// before the reader has scrolled and the first page loads twice for nothing.
+// Six rows is what fits a 758px phone at every density, and two per row (the
+// default, and what 自动 means) keeps the historical 12.
+const PAGE_ROWS = 6;
+function pageSize(cols: ShelfCols | null): number {
+  return (cols ?? 2) * PAGE_ROWS;
+}
 
 // How long the card stays pressed before the reader opens. Short enough to read
 // as an acknowledgement of the tap rather than as lag; long enough for the
@@ -253,12 +262,12 @@ export default function Library() {
     if (dirOverride === null) localStorage.removeItem(SORT_DIR_KEY);
     else localStorage.setItem(SORT_DIR_KEY, dirOverride);
   }, [dirOverride]);
-  // How many cards are currently rendered (paging, see PAGE_SIZE). Paging is a
+  // How many cards are currently rendered (paging, see pageSize). Paging is a
   // phone affordance only: the desktop always painted the whole shelf, and the
   // desktop regressions (drop / shelf) pin that — import must be visible
   // without a scroll.
   const [touch] = useState(isTouchPrimary);
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [visibleCount, setVisibleCount] = useState(() => pageSize(storedCols()));
   useEffect(() => localStorage.setItem(SORT_KEY, sort), [sort]);
   // Covers per row. Removed, not stored as "auto", when 自动 is picked: the
   // absence of the key is what lets a changed default reach everyone.
@@ -332,10 +341,13 @@ export default function Library() {
   const hasMore = visibleBooks.length < sortedBooks.length;
 
   // A fresh keyword or order restarts paging — otherwise the reader could be
-  // parked on page 4 of a list that just changed underneath them.
+  // parked on page 4 of a list that just changed underneath them. Density is
+  // the same rule: a narrower screenful means a different count, so the page
+  // starts over at the size that setting asks for instead of carrying the old
+  // one across.
   useEffect(() => {
-    if (touch) setVisibleCount(PAGE_SIZE);
-  }, [keyword, sort, dir, activeTag, touch]);
+    if (touch) setVisibleCount(pageSize(cols));
+  }, [keyword, sort, dir, activeTag, touch, cols]);
 
   // Load more when the sentinel drifts into view. The scroll container is
   // .lib-scroll (the only scroller on this page), the sentinel renders just
@@ -348,14 +360,14 @@ export default function Library() {
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          setVisibleCount((n) => Math.min(totalRef.current, n + PAGE_SIZE));
+          setVisibleCount((n) => Math.min(totalRef.current, n + pageSize(cols)));
         }
       },
       { root: el.closest('.lib-scroll'), rootMargin: '240px' },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [keyword, sort, dir, activeTag, books, loading, touch, hasMore]);
+  }, [keyword, sort, dir, activeTag, books, loading, touch, hasMore, cols]);
 
   /* ---- long-press: the phone's per-book menu ----
      A 500ms hold anywhere on the card opens the sheet; any movement cancels it
@@ -738,7 +750,7 @@ export default function Library() {
     const cached = cachedBooks(id);
     setBooks(cached ?? []);
     setLoading(cached === null);
-    setVisibleCount(PAGE_SIZE);
+    setVisibleCount(pageSize(cols));
     setActiveTag(null);
     setKeyword('');
     setSelection(null);
@@ -1712,7 +1724,7 @@ export default function Library() {
                   // Reset paging in the same batch: without this the commit
                   // between the pick and the reset effect renders the whole
                   // sorted shelf once — 169 covers decoded for one frame.
-                  setVisibleCount(PAGE_SIZE);
+                  setVisibleCount(pageSize(cols));
                   setSortOpen(false);
                 }}
               >

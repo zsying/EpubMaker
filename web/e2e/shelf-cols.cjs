@@ -48,8 +48,8 @@ async function main() {
   );
 
   await ctx.addInitScript(() => {
-    // Nine books: enough for three rows of three, few enough that paging
-    // (PAGE_SIZE 12) paints all of them at once.
+    // Nine books: enough for three rows of three, few enough that one page
+    // (six rows — 12 cards at two per row) paints all of them at once.
     const mk = (i) => ({
       id: 'b' + i,
       title: '第' + i + '本收藏',
