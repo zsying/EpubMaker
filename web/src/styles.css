@@ -3067,6 +3067,11 @@ html[data-app-theme='midnight'] .turn-veil-band {
 .wd-result .wd-fail-count {
   color: var(--danger);
 }
+/* A batch the reader ended early: the count is what got through, and saying so
+   keeps it from reading as "the rest failed". */
+.wd-result .wd-result-stopped {
+  color: var(--text-3);
+}
 .wd-result-list {
   flex-basis: 100%;
   margin: 4px 0 0;
@@ -3183,17 +3188,92 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-variant-numeric: tabular-nums;
 }
 
+/* A WebDAV batch bar owns the bottom edge on that page; a toast landing there
+   would sit on the very buttons the reader is reaching for. `:has` keeps this
+   out of the page's own CSS — engines without it simply do not lift the toast. */
+.app:has(.wd-bulk) .toasts {
+  bottom: calc(62px + env(safe-area-inset-bottom));
+}
+
+/* The verbs of a batch import. Pinned to the bottom edge because the file list
+   is what scrolls: with a directory's worth of files picked, 导入选中 sat above
+   the list and had to be scrolled back to. Same construction as
+   `.lib-select-actions` (the shelf's own batch bar), so the two read alike. */
 .wd-bulk {
+  position: fixed;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  z-index: 30;
+  width: 100%;
+  max-width: 1180px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 12px;
-  margin-bottom: 12px;
-  background: var(--accent-soft);
-  border: 1px solid #cddaff;
-  border-radius: 9px;
+  padding: 9px 20px calc(11px + env(safe-area-inset-bottom));
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  box-shadow: 0 -6px 18px rgba(16, 24, 40, 0.06);
   font-size: 13px;
   color: var(--text);
+}
+
+/* The fixed strip covers the last rows otherwise. */
+.wd-has-bulk {
+  padding-bottom: calc(104px + env(safe-area-inset-bottom));
+}
+
+.wd-bulk .btn {
+  flex: none;
+}
+
+/* The file in flight: a count that may not wrap, and a name that must — into
+   an ellipsis, since a WebDAV name can be a whole title page. */
+.wd-progress {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wd-progress-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wd-progress-count {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.wd-progress-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.wd-progress-track {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.wd-progress-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.25s ease;
 }
 
 .wd-list {
