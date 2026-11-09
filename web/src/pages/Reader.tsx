@@ -3531,6 +3531,43 @@ export default function Reader() {
     </div>
   );
 
+  // 目录 / 书签 / 划线 are three views of one drawer, and on the phone the foot
+  // of that drawer is where they switch. Closing it to reach the chrome and
+  // open the next one is three taps for what a thumb does in one — and on a
+  // phone that chrome is the thing the drawer was covering.
+  //
+  // All three flags move in one event, so React renders once and the mask never
+  // unmounts between them: the panel swaps in place instead of blinking shut.
+  const drawerSwitch = touchPrimary ? (
+    <div className="drawer-switch" role="tablist" aria-label="目录 / 书签 / 划线">
+      {(
+        [
+          ['toc', '目录', iconToc],
+          ['bm', '书签', iconBookmark(false)],
+          ['ann', '划线', iconPen],
+        ] as const
+      ).map(([key, label, icon]) => {
+        const on = key === 'toc' ? tocOpen : key === 'bm' ? bmOpen : annOpen;
+        return (
+          <button
+            key={key}
+            role="tab"
+            aria-selected={on}
+            className={`drawer-switch-tab${on ? ' on' : ''}`}
+            onClick={() => {
+              setTocOpen(key === 'toc');
+              setBmOpen(key === 'bm');
+              setAnnOpen(key === 'ann');
+            }}
+          >
+            {icon}
+            <span>{label}</span>
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
   // The touch chrome is ALWAYS mounted; closed state is just .chrome-hidden
   // (opacity/visibility). Mounting and unmounting fixed bars forces Android
   // WebView to rebuild its layer tree, which flashed the whole page — the
@@ -4791,6 +4828,7 @@ export default function Reader() {
                 onToggle={toggleToc}
               />
             </div>
+            {drawerSwitch}
           </aside>
         </div>
       )}
@@ -4836,6 +4874,7 @@ export default function Reader() {
                 })
               )}
             </div>
+            {drawerSwitch}
           </aside>
         </div>
       )}
@@ -4878,6 +4917,7 @@ export default function Reader() {
                 })
               )}
             </div>
+            {drawerSwitch}
           </aside>
         </div>
       )}

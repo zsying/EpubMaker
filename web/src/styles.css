@@ -2014,6 +2014,38 @@ html[data-app-theme='midnight'] .turn-veil-band {
   overflow-y: auto;
   padding: 8px 0;
 }
+/* The drawer's own switch, at its foot: 目录 / 书签 / 划线 are three views of the
+   same panel, and on a phone leaving the panel to find another one covers the
+   page it was opened over. Only touch renders it (the desktop chrome already
+   carries all three). Fixed by being the last row of a flex column — the body
+   above it is the only part that scrolls. */
+.drawer-switch {
+  display: flex;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.drawer-switch-tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 8px 0 6px;
+  border: none;
+  background: none;
+  color: var(--text-3);
+  font-size: 11px;
+  font-family: var(--font);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.drawer-switch-tab.on {
+  color: var(--accent);
+}
+.drawer-switch-tab:active {
+  opacity: 0.65;
+}
 .drawer-item {
   display: block;
   width: 100%;
