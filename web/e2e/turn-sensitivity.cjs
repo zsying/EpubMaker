@@ -179,20 +179,22 @@ async function main() {
     deviceScaleFactor: 2,
   });
 
-  /* ---------- 1. the three levels, on the same three distances ---------- */
+  /* ---------- 1. the four levels, on the same five distances ---------- */
   // Each distance sits between two of the levels' thresholds, so the whole
-  // matrix says something: 0.10 under everything, 0.22 only 灵敏, 0.38 not 稳重.
-  const levels = ['light', 'normal', 'firm'];
+  // matrix says something: 0.05 under everything, 0.11 only 极灵敏, 0.22 not
+  // 标准, 0.38 not 稳重, and 0.55 past all four.
+  const levels = ['feather', 'light', 'normal', 'firm'];
   for (const lv of levels) {
     const p = await openReader(ctx, lv);
     const geo = await p.evaluate(GEO);
     const D = geo.stride;
     const expect = {
-      light: [false, true, true],
-      normal: [false, false, true],
-      firm: [false, false, false],
+      feather: [false, true, true, true, true],
+      light: [false, false, true, true, true],
+      normal: [false, false, false, true, true],
+      firm: [false, false, false, false, true],
     }[lv];
-    const fractions = [0.1, 0.22, 0.38];
+    const fractions = [0.05, 0.11, 0.22, 0.38, 0.55];
     const got = [];
     for (let i = 0; i < fractions.length; i++) {
       const dist = Math.round(D * fractions[i]);
@@ -204,7 +206,11 @@ async function main() {
         `turned=${r.turned} delta=${Math.round(r.delta)}`,
       );
     }
-    check(`${lv}: verdicts are monotonic in distance`, !(got[0] && !got[1]) && !(got[1] && !got[2]), got.join(','));
+    check(
+      `${lv}: verdicts are monotonic in distance`,
+      got.every((on, i) => i === 0 || on || !got[i - 1]),
+      got.join(','),
+    );
     await p.close();
   }
 
@@ -260,7 +266,7 @@ async function main() {
       };
     });
     const wantPx = Math.round(Math.min(Math.max(D * 0.3, 48), 160));
-    check('Aa sheet has the row, with all three levels', !!row && row.labels.join('') === '灵敏标准稳重', JSON.stringify(row?.labels));
+    check('Aa sheet has the row, with all four levels', !!row && row.labels.join('') === '极灵敏灵敏标准稳重', JSON.stringify(row?.labels));
     check('it starts on 标准', row?.on === '标准', row?.on);
     check(`the hint names the real distance (${wantPx}px)`, !!row && row.desc.includes(String(wantPx)), row?.desc);
 

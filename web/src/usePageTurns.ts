@@ -121,6 +121,10 @@ export function usePageTurns(args: {
   /** A chapter turn with nothing to slide: fade out, swap, fade in. */
   onDissolve: (apply: () => void) => void;
   onOpenChapter: (cid: string, intent: { type: 'first' | 'last' }) => void;
+  /** The chapter a turn committed to never arrived. The drag has already been
+   *  dropped by the watchdog when this runs; the reader puts the page, the
+   *  outline and the pending intent back on the chapter that is really there. */
+  onChapterStalled: () => void;
   /** A hold that landed on a word: build the selection (the caller owns the
    *  DOM selection — it is the reader's, not the gesture's). */
   onSelectWord: (range: Range) => void;
@@ -199,6 +203,17 @@ export function usePageTurns(args: {
   } | null>(null);
   const dragEndTimer = useRef(0);
   useEffect(() => () => window.clearTimeout(dragEndTimer.current), []);
+
+  // The chapter handoff is the one state that owns the whole page: while it is
+  // up, `beginDragTurn` and `turn` both refuse, because the peek is standing in
+  // for a page that is still loading. It is only ever dropped by a measure pass
+  // that has the new chapter in the DOM — so a chapter that never arrives would
+  // leave the reader on a frozen slide he cannot drag off. It therefore runs on
+  // a leash: a chapter that has not landed by HANDOFF_MS is treated as lost and
+  // the page is handed back.
+  const HANDOFF_MS = 2500;
+  const handoffTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(handoffTimer.current), []);
 
   /* ---- the turn itself ---- */
   // Keyboard, wheel and page-edge clicks keep the reader's fixed-duration sweep
@@ -393,8 +408,25 @@ export function usePageTurns(args: {
     dragEndTimer.current = window.setTimeout(finishDragTurn, TURN_SLIDE_MS + 240);
   }
 
-  function finishDragTurn() {
-    window.clearTimeout(dragEndTimer.current);
+  // See HANDOFF_MS: the handoff is never allowed to outlive the chapter it is
+  // waiting for. Everything the freeze consisted of comes back at once — the
+  // drag offset, the turn classes (which also return the page number), and the
+  // handoff flag that every later gesture checks — so the reader gets a page he
+  // can drag again, showing the chapter he was actually on.
+  function armHandoffWatchdog() {
+    window.clearTimeout(handoffTimer.current);
+    handoffTimer.current = window.setTimeout(() => {
+      if (!peekHandoffRef.current) return;
+      peekHandoffRef.current = false;
+      dragTurnRef.current = null;
+      window.clearTimeout(dragEndTimer.current);
+      placeDrag(0, true);
+      setTurnDrag(null);
+      cb.current.onChapterStalled();
+    }, HANDOFF_MS);
+  }
+
+  function finishDragTurn() {    window.clearTimeout(dragEndTimer.current);
     const d = dragTurnRef.current;
     // A committed swipe is the reader turning the page themselves: from here
     // the page is theirs and 听书 must stop paging it back. (A drag that was
@@ -409,6 +441,7 @@ export function usePageTurns(args: {
         // page while the chapter loads, and measureAndLayout drops the offset in
         // one frame once the new page is painted underneath (see the handoff).
         peekHandoffRef.current = true;
+        armHandoffWatchdog();
         cb.current.onOpenChapter(target.id, { type: d.dir > 0 ? 'first' : 'last' });
         return;
       }
@@ -774,7 +807,16 @@ export function usePageTurns(args: {
 
     const onEnd = (e: TouchEvent) => {
       cancelLongPress();
-      if (!active) return;
+      if (!active) {
+        // The gesture was disowned while a page was still in its hand: a second
+        // finger landed (onStart bails on multi-touch), or the press began on a
+        // surface that is not the page. Nobody let go of this page, but nobody
+        // is holding it either — putting it back is the only honest ending, and
+        // the alternative is a page parked halfway with its number hidden.
+        const held = dragTurnRef.current;
+        if (held && !held.settling) releaseDragTurn(0, true);
+        return;
+      }
       active = false;
       const t = e.changedTouches[0];
       if (!t) {

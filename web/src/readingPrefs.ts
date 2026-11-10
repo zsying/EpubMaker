@@ -75,13 +75,18 @@ export const DEFAULT_MODE: ReadMode = 'paged';
  *
  * 30% is the value this reader shipped with (`stride * 0.3`, floored at 48 px
  * and capped at 160 px), so 标准 keeps every existing reader's muscle memory
- * untouched; the other two levels scale the fraction and, with it, the floor
- * and the cap — scaling only the fraction would let the 160 px cap swallow the
+ * untouched; every other level scales the fraction and, with it, the floor and
+ * the cap — scaling only the fraction would let the 160 px cap swallow the
  * difference on a wide desktop spread.
+ *
+ * 极灵敏 (8%) is for a thumb that turns pages with a short flick rather than a
+ * drag: on a 390 px phone the whole journey is 32 px, which is still well past
+ * the 12 px dead zone that decides "this is a drag at all", so a tap cannot turn
+ * a page by accident — only a deliberate sideways movement can.
  */
 export const TURN_SENSITIVITY_KEY = 'epubmaker.turnSensitivity';
 
-export type TurnSensitivity = 'light' | 'normal' | 'firm';
+export type TurnSensitivity = 'feather' | 'light' | 'normal' | 'firm';
 
 /** `pct` is the share of one spread's width; the multiplier derives from it. */
 export const TURN_SENSITIVITY_LEVELS: Array<{
@@ -89,6 +94,7 @@ export const TURN_SENSITIVITY_LEVELS: Array<{
   label: string;
   pct: number;
 }> = [
+  { id: 'feather', label: '极灵敏', pct: 8 },
   { id: 'light', label: '灵敏', pct: 15 },
   { id: 'normal', label: '标准', pct: 30 },
   { id: 'firm', label: '稳重', pct: 50 },

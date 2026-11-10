@@ -5805,6 +5805,30 @@ html[data-app-theme='midnight'] .turn-veil-band {
 .rd-seg.tight button {
   padding: 7px 12px;
 }
+
+/* Four levels (极灵敏 灵敏 标准 稳重) no longer fit beside a label at 360 CSS px
+   — the label wrapped to two lines and its hint to four, on both the Aa sheet
+   and Me→设置. Under 420 px the row stacks instead: the label and its hint take
+   the full width, the segment sits under them sharing that width equally. */
+@media (max-width: 420px) {
+  .rd-set-row.wide-seg,
+  .st-row.wide-seg {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .rd-set-row.wide-seg .rd-seg,
+  .st-row.wide-seg .rd-seg {
+    align-self: stretch;
+  }
+
+  .rd-set-row.wide-seg .rd-seg button,
+  .st-row.wide-seg .rd-seg button {
+    flex: 1 1 0;
+    padding: 8px 6px;
+  }
+}
 .rd-themes {
   display: flex;
   gap: 18px;

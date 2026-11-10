@@ -228,7 +228,7 @@ export default function Settings() {
           {/* Same key and same levels as the reader's Aa sheet. The hint is a
               share of the page, not a pixel count: this page has no spread to
               measure, and the fraction is what carries across screen sizes. */}
-          <div className="st-row">
+          <div className="st-row wide-seg">
             <span className="st-lb">
               翻页灵敏度
               <small>横向拖过 {turnLevelPct(turnSens)}% 页宽才翻页</small>

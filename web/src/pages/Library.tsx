@@ -13,7 +13,14 @@ import { api, Book, DictStatus, isDesktopHost, pickEpubFiles, pickImageFile, She
 import { isTouchPrimary, prefersReducedMotion } from '../device';
 import { exportBookToHost } from '../exportEpub';
 import { canResolveDropPaths, onDroppedFiles } from '../filedrop';
-import { currentShelfId as readShelfId, DEFAULT_SHELF_ID, rememberShelfId } from '../shelfState';
+import {
+  currentShelfId as readShelfId,
+  DEFAULT_SHELF_ID,
+  rememberShelfId,
+  rememberShelfScroll,
+  savedShelfScroll,
+  shelfScrollKey,
+} from '../shelfState';
 import { toast, toastError } from '../toast';
 
 // The shelf survives its own unmount. Opening a book, checking the notebook or
@@ -366,6 +373,47 @@ export default function Library() {
   useEffect(() => {
     if (touch) setVisibleCount(pageSize(cols));
   }, [keyword, sort, dir, activeTag, touch, cols]);
+
+  /* ---- coming back from a book ----
+     The shelf is a place you browse: you scroll to #24, open it, decide it is
+     not tonight's book, and close it. Landing at the top means finding #25
+     again by hand, every single time. The offset is remembered while the reader
+     scrolls and restored on the way back in.
+
+     Two steps, because the phone paints the shelf in pages: read the memory
+     once the books are in, then scroll to it — and if the browser clamps (the
+     cards above the target are not painted yet), ask for another page and try
+     again on the next commit. Without that the restore would silently stop at
+     the end of the first page. */
+  const scrollElRef = useRef<HTMLDivElement | null>(null);
+  // The search box and the tag filter are part of the list, so they are part of
+  // the key: a position measured in a filtered shelf means nothing unfiltered.
+  const scrollKey = `${shelfScrollKey(shelfId, sort, dir, activeTag)}|${keyword}`;
+  const restoredKeyRef = useRef<string | null>(null);
+  const scrollTargetRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (loading) return;
+    if (restoredKeyRef.current === scrollKey) return;
+    restoredKeyRef.current = scrollKey;
+    const top = savedShelfScroll(scrollKey);
+    if (top && top > 0) scrollTargetRef.current = top;
+  }, [loading, scrollKey]);
+  useEffect(() => {
+    const el = scrollElRef.current;
+    const target = scrollTargetRef.current;
+    if (!el || target === null) return;
+    el.scrollTop = target;
+    if (el.scrollTop >= target - 2) {
+      scrollTargetRef.current = null;
+      return;
+    }
+    // Clamped short of the target: the cards above it do not exist yet.
+    if (visibleBooks.length < sortedBooks.length) {
+      setVisibleCount((n) => Math.min(sortedBooks.length, n + pageSize(cols)));
+      return;
+    }
+    scrollTargetRef.current = null;
+  }, [visibleBooks.length, sortedBooks.length, cols]);
 
   // Load more when the sentinel drifts into view. The scroll container is
   // .lib-scroll (the only scroller on this page), the sentinel renders just
@@ -1296,7 +1344,14 @@ export default function Library() {
         )
       )}
 
-      <div className="lib-scroll">
+      <div
+        className="lib-scroll"
+        ref={scrollElRef}
+        // Only the reader's own scrolling is remembered: the restore below sets
+        // scrollTop on the element, which fires this too, and that write is the
+        // same number.
+        onScroll={(e) => rememberShelfScroll(scrollKey, e.currentTarget.scrollTop)}
+      >
         {desktop && !shelfLocked ? (
           <div className={`dropzone${over ? ' over' : ''}`} onClick={() => void pickAndImport()}>
             {importing ? '正在解析 EPUB…' : '把 .epub 文件拖到这里，或点击选择文件（支持多选）'}

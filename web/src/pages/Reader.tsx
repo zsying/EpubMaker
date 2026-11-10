@@ -1652,6 +1652,17 @@ export default function Reader() {
     noteOwnScroll,
   } = listenSession;
 
+  // Starting 听书 hands the bottom of the screen over to the player. The tab row
+  // is what the reader just used, and leaving it up stacks two bars for one
+  // control — the player sits 158 px higher only to clear a row that is not
+  // doing anything. Closing the chrome here rather than in the tap handler
+  // covers every way in (the tab, the AI sheet, the listen sheet) with one rule;
+  // it is a handover, not a lock, so a tap on the page still brings it back.
+  const listening = !!listen;
+  useEffect(() => {
+    if (listening) setChromeOpen(false);
+  }, [listening]);
+
   /* ---- the neighbouring chapter's page, laid out before it is needed ---- */
   // A chapter turn only slides if there is a page to slide in, and that page has
   // to exist before the finger gets there. It is fetched while the reader sits
@@ -2280,6 +2291,19 @@ export default function Reader() {
     onSlide: slideTurn,
     onDissolve: startTurn,
     onOpenChapter: openChapter,
+    onChapterStalled: () => {
+      // A chapter turn's chapter never arrived (usePageTurns' watchdog has
+      // already put the drag layer and the peek back). `current` had already
+      // moved to the chapter that did not load, so the title, the outline and
+      // the page counter would describe a page that is not on screen: return
+      // them to the text that is, drop the intent it will never consume, and
+      // let the next drag try the turn again.
+      setPeek(null);
+      pageIntentRef.current = null;
+      const here = htmlChapterRef.current;
+      if (here && currentRef.current !== here) setCurrent(here);
+      scheduleMeasure();
+    },
     onSelectWord: selectWord,
     onSelectionStart: releaseSelection,
     hitWord: wordHitAt,
@@ -4044,13 +4068,13 @@ export default function Reader() {
             {/* How far a horizontal drag has to go. The number shown is the
                 one the gesture actually uses, measured against this spread, so
                 a reader can pick a level and see what it means in pixels
-                instead of guessing what "灵敏" is worth. */}
-            <div className="rd-set-row">
+                instead of guessing what "灵敏" is worth. Four levels do not fit
+                beside this label on a phone; see .wide-seg in styles.css. */}
+            <div className="rd-set-row wide-seg">
               <span className="rd-set-label">
                 翻页灵敏度
                 <small className="rd-set-desc">
-                  拖过约 {Math.round(turnThresholds(turnSens, turnGeomRef.current.stride).far)} px
-                  翻页
+                  约 {Math.round(turnThresholds(turnSens, turnGeomRef.current.stride).far)} px 翻页
                 </small>
               </span>
               <div className="rd-seg tight">
