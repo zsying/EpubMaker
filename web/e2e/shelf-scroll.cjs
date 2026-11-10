@@ -45,16 +45,33 @@ function mock() {
     updatedAt: '2026-01-01T00:00:00Z',
   });
   const books = Array.from({ length: 40 }, (_, i) => mk(i + 1));
+  // A real shelf is ordered by when a book was last read, so opening one moves
+  // it to the front. That re-sort is what makes the restore more than a single
+  // `scrollTop =`: React re-inserts every card, the scroller is empty for a
+  // frame, and the browser clamps the offset to 0 in the middle of it.
+  let reorder = false;
+  const opened = [];
+  window.__reorderAfterReading = (on) => {
+    reorder = on;
+  };
   const shelves = [
     { id: 'default', name: '书架', position: 0, bookCount: books.length, hasLock: false, locked: false },
   ];
   const chapter = () => ({ title: 'Chapter 1', html: '<p>正文</p>' });
   const backend = {
     ListShelves: async () => shelves,
-    ListBooks: async () => books,
+    ListBooks: async () => {
+      if (!reorder || opened.length === 0) return books;
+      const i = books.findIndex((b) => b.id === opened[opened.length - 1]);
+      if (i <= 0) return books;
+      return [books[i], ...books.slice(0, i), ...books.slice(i + 1)];
+    },
     ListProgress: async () => [],
     DictStatus: async () => ({ installed: true, path: '', entries: 1 }),
-    GetBook: async () => books[0],
+    GetBook: async (id) => {
+      opened.push(id);
+      return books.find((b) => b.id === id) ?? books[0];
+    },
     ListChapters: async () => [
       { id: 'c1', bookId: 'b1', index: 0, title: 'Chapter 1', href: 'c1.xhtml', updatedAt: '' },
     ],
@@ -163,12 +180,12 @@ async function main() {
   check('with the same book at the top of the screen', back.first === anchor, `${anchor} -> ${back.first}`);
 
   // The memory follows the reader: scrolled back to the top, the next visit
-  // restores the top, not the deep position from the visit before.
-  await page.evaluate(() => {
-    const el = document.querySelector('.lib-scroll');
-    el.scrollTop = 0;
-  });
-  await page.waitForTimeout(300);
+  // restores the top, not the deep position from the visit before. Scrolled
+  // with a wheel rather than by writing scrollTop, because a real scroll is
+  // also what tells the restore to let go of the list.
+  await page.mouse.move(200, 400);
+  await page.mouse.wheel(0, -6000);
+  await page.waitForTimeout(400);
   const top = await view();
   await page.evaluate(() => {
     const card = document.querySelector('.book-card');
@@ -183,6 +200,54 @@ async function main() {
     'a visit made from the top comes back to the top',
     Math.abs(second.top - top.top) <= 2 && second.top < 60,
     `${top.top} -> ${second.top}`,
+  );
+
+  // Now the case only the phone showed: the shelf re-sorts while you are away
+  // (you just read a book, so it moves to the front), every card is re-inserted,
+  // and the browser clamps the offset to 0 in the gap. The position has to
+  // survive that, or "back where I was" is a promise the feature cannot keep.
+  //
+  // Only the re-sort is reproduced here — desktop chromium reorders without
+  // ever emptying the container, so it does not clamp and cannot reproduce the
+  // jump. The clamp itself was measured on the phone (WebView empties the
+  // scroller for a frame while React re-inserts the cards); what a desktop gate
+  // can hold down is the part that used to be untested: the offset surviving a
+  // re-sort, and the re-sort actually happening.
+  await page.evaluate(() => window.__reorderAfterReading(true));
+  for (let i = 0; i < 8; i++) {
+    await page.evaluate(() => {
+      const el = document.querySelector('.lib-scroll');
+      el.scrollTop = el.scrollTop + 500;
+    });
+    await page.waitForTimeout(220);
+  }
+  const deep2 = await view();
+  check('the shelf can be scrolled deep again', deep2.top > 1500, `${deep2.top}px`);
+  await page.evaluate((title) => {
+    const card = [...document.querySelectorAll('.book-card')].find(
+      (c) => c.querySelector('.book-title')?.textContent === title,
+    );
+    card?.click();
+  }, deep2.first);
+  await page.waitForSelector('.reader', { timeout: 5000 });
+  await page.waitForTimeout(300);
+  await page.goBack();
+  await page.waitForSelector('.book-card', { timeout: 5000 });
+  // Long enough for the re-sort to land, which is the moment it would break.
+  await page.waitForTimeout(1200);
+  const afterResort = await view();
+  check(
+    'a re-sort on the way back does not reset the offset',
+    Math.abs(afterResort.top - deep2.top) <= 2,
+    `${deep2.top} -> ${afterResort.top}`,
+  );
+  const nowFirst = await page.evaluate(
+    () => document.querySelector('.book-card .book-title')?.textContent ?? null,
+  );
+  check(
+    'and the book that was read really did move to the front',
+    nowFirst === deep2.first,
+    `${deep2.first} -> ${nowFirst}`,
   );
 
   const failed = results.filter((r) => !r.ok).length;

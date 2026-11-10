@@ -180,6 +180,13 @@ function pageSize(cols: ShelfCols | null): number {
   return (cols ?? 2) * PAGE_ROWS;
 }
 
+// How long a restored scroll offset is defended after it lands. Closing a book
+// re-sorts the shelf, and the reorder re-inserts every card; for a frame the
+// scroller is empty and the browser clamps its offset to 0. The window only has
+// to outlast that re-render (a couple of hundred ms on a phone), and it is
+// dropped the moment a finger touches the list, so it can never fight a reader.
+const SCROLL_HOLD_MS = 1500;
+
 // How long the card stays pressed before the reader opens. Short enough to read
 // as an acknowledgement of the tap rather than as lag; long enough for the
 // press-in transition to actually be painted.
@@ -384,13 +391,24 @@ export default function Library() {
      once the books are in, then scroll to it — and if the browser clamps (the
      cards above the target are not painted yet), ask for another page and try
      again on the next commit. Without that the restore would silently stop at
-     the end of the first page. */
+     the end of the first page.
+
+     And a third thing, which only the phone showed: landing is not staying.
+     Closing a book re-sorts the shelf — the book you just read moves to its
+     new place — and reordering re-inserts every card. For a frame the scroller
+     holds no cards at all, and the browser clamps its offset to 0 before the
+     cards come back. So the target is held for a moment and re-asserted on any
+     frame where it drifted, until the offset survives on its own. */
   const scrollElRef = useRef<HTMLDivElement | null>(null);
   // The search box and the tag filter are part of the list, so they are part of
   // the key: a position measured in a filtered shelf means nothing unfiltered.
   const scrollKey = `${shelfScrollKey(shelfId, sort, dir, activeTag)}|${keyword}`;
+  const scrollKeyRef = useRef(scrollKey);
+  scrollKeyRef.current = scrollKey;
   const restoredKeyRef = useRef<string | null>(null);
   const scrollTargetRef = useRef<number | null>(null);
+  const scrollHoldRef = useRef(0);
+  useEffect(() => () => window.cancelAnimationFrame(scrollHoldRef.current), []);
   useEffect(() => {
     if (loading) return;
     if (restoredKeyRef.current === scrollKey) return;
@@ -403,17 +421,36 @@ export default function Library() {
     const target = scrollTargetRef.current;
     if (!el || target === null) return;
     el.scrollTop = target;
-    if (el.scrollTop >= target - 2) {
+    if (el.scrollTop < target - 2) {
+      // Clamped short of the target: the cards above it do not exist yet.
+      if (visibleBooks.length < sortedBooks.length) {
+        setVisibleCount((n) => Math.min(sortedBooks.length, n + pageSize(cols)));
+        return;
+      }
       scrollTargetRef.current = null;
       return;
     }
-    // Clamped short of the target: the cards above it do not exist yet.
-    if (visibleBooks.length < sortedBooks.length) {
-      setVisibleCount((n) => Math.min(sortedBooks.length, n + pageSize(cols)));
-      return;
-    }
-    scrollTargetRef.current = null;
+    window.cancelAnimationFrame(scrollHoldRef.current);
+    const until = performance.now() + SCROLL_HOLD_MS;
+    const hold = () => {
+      const box = scrollElRef.current;
+      if (!box || scrollTargetRef.current !== target) return;
+      if (Math.abs(box.scrollTop - target) > 2) {
+        box.scrollTop = target;
+        // The clamp has already written its 0 into the memory this restore came
+        // from. Put the real offset back once the cards are there, or the next
+        // visit starts at the top again.
+        if (Math.abs(box.scrollTop - target) <= 2) rememberShelfScroll(scrollKeyRef.current, target);
+      }
+      if (performance.now() < until) scrollHoldRef.current = requestAnimationFrame(hold);
+      else scrollTargetRef.current = null;
+    };
+    scrollHoldRef.current = requestAnimationFrame(hold);
   }, [visibleBooks.length, sortedBooks.length, cols]);
+  // Anything the reader does to the list ends the restore's claim on it.
+  const releaseScrollRestore = () => {
+    scrollTargetRef.current = null;
+  };
 
   // Load more when the sentinel drifts into view. The scroll container is
   // .lib-scroll (the only scroller on this page), the sentinel renders just
@@ -1349,8 +1386,17 @@ export default function Library() {
         ref={scrollElRef}
         // Only the reader's own scrolling is remembered: the restore below sets
         // scrollTop on the element, which fires this too, and that write is the
-        // same number.
+        // same number. The clamp that can cut in while the list is reordered is
+        // the exception — it writes a 0 — and the hold below puts the truth
+        // back, so nothing here has to guess which write was the browser's.
         onScroll={(e) => rememberShelfScroll(scrollKey, e.currentTarget.scrollTop)}
+        // A finger or a wheel on the list means the reader is driving now: drop
+        // whatever is left of the restore instead of pulling the offset back
+        // under them. The hold is short, but it is long enough to fight a
+        // desktop wheel, which arrives without a pointerdown.
+        onPointerDown={releaseScrollRestore}
+        onWheel={releaseScrollRestore}
+        onKeyDown={releaseScrollRestore}
       >
         {desktop && !shelfLocked ? (
           <div className={`dropzone${over ? ' over' : ''}`} onClick={() => void pickAndImport()}>
