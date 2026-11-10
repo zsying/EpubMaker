@@ -143,6 +143,15 @@ async function main() {
   // into view, so one big jump would stop at the end of page one.
   const start = await view();
   check('the shelf paints its first page', start.cards === 12 && start.top === 0, JSON.stringify(start));
+
+  // Tripwire for a phone-only fix: Android WebView drops the offset to 0 when
+  // the shelf's cards are re-ordered, and scroll anchoring is what it acts on.
+  // Desktop chromium keeps the offset either way, so this cannot assert the
+  // behaviour — only that the line is still there.
+  const anchorPolicy = await page.evaluate(
+    () => getComputedStyle(document.querySelector('.lib-scroll')).overflowAnchor,
+  );
+  check('the scroller keeps the browser from re-anchoring it', anchorPolicy === 'none', anchorPolicy);
   for (let i = 0; i < 8; i++) {
     await page.evaluate(() => {
       const el = document.querySelector('.lib-scroll');

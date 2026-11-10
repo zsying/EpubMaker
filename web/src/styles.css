@@ -601,6 +601,15 @@ a {
   min-height: 0;
   overflow-y: auto;
   padding-bottom: 40px;
+  /* Coming back from a book, the shelf re-sorts — the book just read moves to
+     its new place — and every card is re-inserted. Android WebView then drops
+     the scroll offset to 0, about 150ms after the restore has correctly set it.
+     Measured on the phone: 1966 -> 0 -> hold puts it back. Turning scroll
+     anchoring off keeps the numeric offset through the reorder, and the restore
+     no longer needs defending. Desktop chromium never showed the reset, so this
+     line has no gate that fails without it — `shelf-scroll.cjs` only asserts
+     the property is still here. */
+  overflow-anchor: none;
 }
 
 .lib-head h1 {
