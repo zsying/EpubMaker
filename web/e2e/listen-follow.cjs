@@ -165,7 +165,7 @@ async function main() {
       if (!fn) return false;
       fn({ type: 'start', sid: s });
       return true;
-    }, String(sid));
+    }, `${CHAPTER.id}:${sid}`);
 
   // Start listening the way the phone chrome does.
   const started = await page.evaluate(() => {
@@ -197,11 +197,18 @@ async function main() {
   check('the bar offers the way back', await away(), '');
 
   // T4: the voice keeps reading while the reader is away — and the page does
-  // not chase it. That is the whole point of pausing the follow.
+  // not chase it. That is the whole point of pausing the follow. (Whether the
+  // band is painted on the page the reader turned to is not decided by the
+  // follow any more, but by whether the sentence is on that page: see
+  // listen-band.cjs.)
   await engineSays(4);
   await page.waitForTimeout(400);
   check('a sentence start does not steal the page back', (await num()) === afterTurn, `page ${await num()}`);
-  check('and paints no band on a page the reader is on', (await marks()) === 0, '');
+  check(
+    'and the band stays on the page the sentence is on',
+    (await marks()) === 0,
+    `${await marks()} box(es) on page ${await num()}`,
+  );
 
   // T5: the way back lands where the voice is NOW, not where it was.
   await page.click('.listen-bar .lb-meta');

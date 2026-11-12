@@ -14,6 +14,37 @@ import { chapterHost } from './sentence';
 
 export type Span = { start: number; end: number; text: string };
 
+/* ------------------------------- sentence ids ------------------------------ */
+
+/** A sentence's id on the wire is `<chapter>:<index>`.
+ *
+ * A bare index is enough while the engine queue only ever holds one chapter,
+ * and it stops being enough the moment the queue spans a boundary: the phone's
+ * engine reads on with the screen off (that is the point of queueing a whole
+ * chapter there), so by the time the page hears from it again the id may name a
+ * chapter that is not the one on screen. Without the chapter in the id the page
+ * cannot tell "sentence 4 of this chapter" from "sentence 4 of the next one",
+ * and the two failure modes are both silent: the page stays on the old chapter
+ * while the voice reads the new one, or the highlight lands on a different
+ * sentence that happens to share the number.
+ *
+ * `lastIndexOf` on both ends: chapter ids are opaque strings and are allowed to
+ * contain a colon, an index is not. */
+export function spanSid(cid: string, index: number): string {
+  return `${cid}:${index}`;
+}
+
+/** The inverse, or null for an id that cannot be one of ours. */
+export function parseSid(sid: string): { cid: string; index: number } | null {
+  if (!sid) return null;
+  const at = sid.lastIndexOf(':');
+  if (at <= 0 || at === sid.length - 1) return null;
+  const cid = sid.slice(0, at);
+  const index = Number(sid.slice(at + 1));
+  if (!cid || !Number.isFinite(index) || index < 0 || !Number.isInteger(index)) return null;
+  return { cid, index };
+}
+
 /* ------------------------------ sentence split ----------------------------- */
 
 const BLOCK = new Set([
@@ -252,6 +283,12 @@ export function nativeTts(): {
   setVoice(name: string): void;
   /** Optional: the notification/session surface, absent on older bridges. */
   setNowPlaying?(json: string): void;
+  /** Optional: the bridge keeps its own queue and cursor, so pausing does not
+   *  have to throw that queue away. Absent on older bridges, where the reader
+   *  falls back to clearing and re-pushing. */
+  pause?(): void;
+  /** False when the bridge has no queue left to continue from. */
+  resume?(): boolean;
 } | null {
   const w = window as unknown as {
     EpubMakerTts?: { speak?: unknown };
@@ -333,11 +370,18 @@ export function prepareTts(engine: TtsEngine) {
  * reading — its queue lives in Java. So on the way back the only source of
  * truth is the bridge, and this is the question to ask it.
  *
- * `sid` is the sentence sounding now (`null` when there is none), `speaking` is
- * whether the queue still has work in it: a queue that drained while the screen
- * was off is a session that quietly stopped, and the reader has to say so rather
- * than keep claiming it is playing. */
-export function nativeVoicePosition(): { sid: number | null; speaking: boolean } | null {
+ * `sid` is the id of the sentence sounding now (`null` when there is none) and
+ * carries its chapter, so a queue that crossed a boundary while the screen was
+ * off is still resolvable. `speaking` is whether there is speech left in the
+ * engine; `active` is whether the session itself is still up — a paused one has
+ * `speaking: false` but is not over, and the two are answered differently: the
+ * first keeps the bar, the second takes it away. */
+export function nativeVoicePosition(): {
+  sid: string | null;
+  speaking: boolean;
+  active: boolean;
+  paused: boolean;
+} | null {
   const bridge = nativeTts();
   if (!bridge) return null;
   let raw = '';
@@ -348,14 +392,21 @@ export function nativeVoicePosition(): { sid: number | null; speaking: boolean }
   }
   if (!raw) return null;
   try {
-    const st = JSON.parse(raw) as { sid?: unknown; speaking?: unknown };
-    // The bridge sends "" when nothing is sounding, and `Number('')` is 0 — the
-    // first sentence. A blank id has to be "no sentence", never sentence one.
-    const id = typeof st.sid === 'string' ? st.sid.trim() : st.sid;
-    const n = id === '' || id === undefined || id === null ? NaN : Number(id);
+    const st = JSON.parse(raw) as {
+      sid?: unknown;
+      speaking?: unknown;
+      active?: unknown;
+      paused?: unknown;
+    };
+    // An empty id is "no sentence sounding"; it is never id 0.
+    const id = typeof st.sid === 'string' ? st.sid.trim() : '';
     return {
-      sid: Number.isFinite(n) && n >= 0 ? n : null,
+      sid: id ? id : null,
       speaking: st.speaking === true,
+      // Bridges from before the session flags answered without them; `speaking`
+      // is then the only evidence there was, so it stands in for `active`.
+      active: st.active === undefined ? st.speaking === true : st.active === true,
+      paused: st.paused === true,
     };
   } catch {
     return null;

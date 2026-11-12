@@ -7799,6 +7799,37 @@ html[data-app-theme='midnight'] .turn-veil-band {
   cursor: pointer;
 }
 
+/* 回到听读位置. Disabled — not hidden — while the page already follows: the
+   control has to be findable before it is needed. */
+.lb-return:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+.lb-return:disabled:active {
+  background: transparent;
+}
+
+/* 360px is the narrow phone this bar has to survive, and it now carries seven
+   controls. The sentence counter is the thing that gives way last, so the
+   chrome around it gets a little tighter rather than the text getting cut. */
+@media (max-width: 400px) {
+  .listen-bar {
+    gap: 0;
+    padding: 6px 4px;
+  }
+  .lb-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .lb-rate {
+    min-width: 34px;
+    padding: 0 4px;
+  }
+  .lb-close {
+    width: 24px;
+  }
+}
+
 /* The tab that starts listening says so while a session is live. */
 .m-tab.listening {
   color: var(--accent);

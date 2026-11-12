@@ -67,6 +67,44 @@ public class TtsBridge {
     private int pendingChars;
     private static final int PENDING_CHARS_MAX = 512 * 1024;
 
+    /** One sentence handed to the engine. The text is kept because the queue can
+     *  have to be rebuilt: skipping a sentence, or recovering from an engine that
+     *  went quiet, means stopping the platform queue and re-submitting what is
+     *  still to be read — and `TextToSpeech` cannot hand text back. */
+    private static final class Item {
+        final String id;
+        final String text;
+
+        Item(String id, String text) {
+            this.id = id;
+            this.text = text;
+        }
+    }
+
+    /** Everything submitted to the engine, in order, for the chapter(s) the page
+     *  queued. Small: a chapter of Chinese text is a few hundred kilobytes, and
+     *  the page only ever queues this chapter plus the next. */
+    private final java.util.concurrent.CopyOnWriteArrayList<Item> submitted =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Index in {@link #submitted} of the sentence speaking now (-1 = none yet).
+     *  This is the cursor the media buttons act on, and the reason the buttons
+     *  work with the screen off: nothing here depends on the page being alive. */
+    private volatile int cursor = -1;
+    /** The reader paused. The queue is kept, so resuming picks up the sentence
+     *  that was interrupted instead of re-reading the chapter. */
+    private volatile boolean paused;
+    /** A call or another player took the audio; the run resumes when it comes
+     *  back. Only a permanent loss ends the session. */
+    private boolean resumeOnFocus;
+    /** Last time the engine reported anything. The watchdog compares against it
+     *  to notice an engine process that died without telling us. */
+    private volatile long lastProgressAt;
+    private boolean watchdogOn;
+    /** An engine that says nothing for this long is treated as dead. A sentence
+     *  of Chinese at 1x never runs a minute; the longest single utterance the
+     *  page produces is ~110 characters, about 30 seconds. */
+    private static final long STALL_MS = 60_000;
+
     private TextToSpeech tts;
     private boolean starting;
     private volatile boolean ready;
@@ -82,7 +120,7 @@ public class TtsBridge {
      * sentence JS heard: the pre-black position. Read by `status()`. */
     private volatile String speakingSid = "";
     /** Utterances handed to the engine and not yet reported done/error. */
-    private int inflight;
+    private volatile int inflight;
     private float rate = 1f;
     private String voiceName = "";
     private boolean focusHeld;
@@ -96,7 +134,7 @@ public class TtsBridge {
      * drops focus and the service — which is exactly when the system would
      * decide the app is idle and freeze it. Only `clear()` (pause, exit, engine
      * switch) ends a session deliberately. */
-    private boolean sessionActive;
+    private volatile boolean sessionActive;
     private PowerManager.WakeLock wakeLock;
     /** How long a session survives an empty queue before it is wound down on
      * its own, so a reader that died mid-chapter cannot strand a notification
@@ -108,14 +146,33 @@ public class TtsBridge {
         abandonFocus();
         endSession();
     };
+    /** Notices an engine that died without saying so. A method reference, not a
+     *  lambda: the tick re-posts itself, and naming the field it initialises from
+     *  inside its own initialiser is a compile error ("self-reference in
+     *  initializer") — a lambda body still counts. Declared here, after every
+     *  field it reads, for the same reason about forward references. */
+    private final Runnable watchdog = this::watchdogTick;
     /** The instance a notification button should reach. */
     private static volatile TtsBridge current;
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
-        // A phone call or another player taking the stream: stop cleanly rather
-        // than talk over it. JS sees `idle` and shows the bar as paused.
-        if (change == AudioManager.AUDIOFOCUS_LOSS
-                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+        // Three outcomes, not two. Losing the audio for good (another player
+        // started) ends the session. Losing it for a moment — a call, a
+        // navigation prompt — used to end it as well, which meant a phone call
+        // during 听书 silently finished the book for the evening. A transient
+        // loss now pauses, and the run comes back when the focus does.
+        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            resumeOnFocus = false;
             stopInternal("focus_lost");
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if (inflight > 0) {
+                resumeOnFocus = true;
+                pauseInternal();
+            }
+        } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            if (resumeOnFocus) {
+                resumeOnFocus = false;
+                resumeInternal();
+            }
         }
     };
 
@@ -127,28 +184,61 @@ public class TtsBridge {
     }
 
     /** A control on the media notification / lock screen / headset was pressed.
-     * The reader owns the session, so all this does is hand the button over. */
+     *
+     * It used to be forwarded to the page unconditionally, which made the widget
+     * useless exactly when it matters: with the screen off the WebView is frozen,
+     * and a press went into a JS engine that was not running. The queue lives
+     * here, so the buttons are answered here whenever there is a queue to move
+     * through; the page is only asked when there is not (the online voice, whose
+     * audio belongs to an <audio> element and knows nothing about this class). */
     static void dispatchCommand(String command) {
         TtsBridge self = current;
         if (self == null) return;
         self.main.post(() -> {
-            WebView view = self.webView;
-            if (view == null) return;
-            try {
-                view.evaluateJavascript(
-                        "window.__epubListen&&window.__epubListen(" + JSONObject.quote(command) + ");",
-                        null);
-            } catch (Exception e) {
-                Log.w(TAG, "dispatch " + command + " failed", e);
-            }
+            if (!self.handleCommand(command)) self.forwardToJs(command);
         });
+    }
+
+    /** True when this class could act on the button itself. */
+    private boolean handleCommand(String command) {
+        if (submitted.isEmpty()) return false;
+        switch (command) {
+            case "toggle":
+                if (paused) resumeInternal();
+                else pauseInternal();
+                return true;
+            case "next":
+                skip(1);
+                return true;
+            case "prev":
+                skip(-1);
+                return true;
+            case "stop":
+                stopInternal("stop");
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void forwardToJs(String command) {
+        WebView view = webView;
+        if (view == null) return;
+        try {
+            view.evaluateJavascript(
+                    "window.__epubListen&&window.__epubListen(" + JSONObject.quote(command) + ");",
+                    null);
+        } catch (Exception e) {
+            Log.w(TAG, "dispatch " + command + " failed", e);
+        }
     }
 
     /** Engine state as JSON. Safe to call before init: reports what is known.
      *
-     * `sid` and `speaking` are what a reader that just came back from a frozen
-     * WebView needs: which sentence is sounding now, and whether the queue still
-     * has anything in it. See `speakingSid`. */
+     * `sid` / `speaking` are what a reader that just came back from a frozen
+     * WebView needs; `active` / `paused` tell it whether the session is still
+     * there, which is the difference between "keep the bar" and "put it away".
+     * `index` / `total` are the cursor, for the log. */
     @JavascriptInterface
     public String status() {
         JSONObject o = new JSONObject();
@@ -159,6 +249,10 @@ public class TtsBridge {
             o.put("voice", voiceName);
             o.put("sid", speakingSid);
             o.put("speaking", inflight > 0);
+            o.put("active", sessionActive);
+            o.put("paused", paused);
+            o.put("index", cursor);
+            o.put("total", submitted.size());
         } catch (Exception ignored) {
         }
         return o.toString();
@@ -223,6 +317,11 @@ public class TtsBridge {
             if (active) {
                 startSession();
             } else {
+                // The page says the session is over. Whatever it left here — a
+                // paused queue included — goes with it, so a button pressed
+                // afterwards cannot start reading a book nobody is listening to.
+                paused = false;
+                resumeOnFocus = false;
                 endSession();
             }
             WailsForegroundService.postNowPlaying(activity, json);
@@ -233,6 +332,126 @@ public class TtsBridge {
     @JavascriptInterface
     public void clear() {
         main.post(() -> stopInternal("clear"));
+    }
+
+    /** Pauses without throwing the queue away. The sentence that was interrupted
+     *  is the one `resume()` reads again — the platform has no "continue from
+     *  the middle of this utterance", and re-reading one sentence is what a
+     *  paused podcast does too. */
+    @JavascriptInterface
+    public void pause() {
+        main.post(this::pauseInternal);
+    }
+
+    /** Continues the queue, or reports that there is nothing to continue: a
+     *  session can drain while the page is frozen, and the page has no way to
+     *  know that until it asks. A `false` answer is the instruction to push the
+     *  chapter again, which is what the old clear-and-repush pause did. */
+    @JavascriptInterface
+    public boolean resume() {
+        if (submitted.isEmpty()) return false;
+        main.post(this::resumeInternal);
+        return true;
+    }
+
+    /* ------------------------------ the queue ------------------------------ */
+
+    private void pauseInternal() {
+        if (!sessionActive) return;
+        paused = true;
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Exception e) {
+                Log.w(TAG, "pause stop failed", e);
+            }
+        }
+        inflight = 0;
+        speakingSid = "";
+        // A session left paused is still a notification and a wake lock. Give it
+        // the same grace an empty queue gets, so walking away from a paused book
+        // does not leave the widget in the shade for ever.
+        main.removeCallbacks(drainGrace);
+        main.postDelayed(drainGrace, DRAIN_GRACE_MS);
+        emit("idle", "", "pause", null);
+    }
+
+    private void resumeInternal() {
+        if (submitted.isEmpty()) return;
+        // A session that was paused long enough for the drain grace to wind it
+        // down still has its queue; pressing play is a request to read, so the
+        // session comes back rather than lying about being paused.
+        if (!sessionActive) {
+            sessionActive = true;
+            startSession();
+        }
+        paused = false;
+        main.removeCallbacks(drainGrace);
+        int from = cursor >= 0 ? Math.min(cursor, submitted.size() - 1) : 0;
+        emit("resume", submitted.get(from).id, null, null);
+        submitFrom(from);
+    }
+
+    /** Moves the cursor `delta` sentences and rebuilds the queue from there.
+     *  Rebuilding is the only way: `TextToSpeech` offers no way to remove what is
+     *  already queued, so the platform queue is dropped and the rest submitted
+     *  again from the mirror. */
+    private void skip(int delta) {
+        if (submitted.isEmpty()) return;
+        int from = cursor >= 0 ? cursor : 0;
+        int target = Math.max(0, Math.min(submitted.size() - 1, from + delta));
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Exception e) {
+                Log.w(TAG, "skip stop failed", e);
+            }
+        }
+        inflight = 0;
+        cursor = target;
+        // Reported before the engine confirms it, so a page that comes back
+        // mid-skip is told where the voice went, not where it was.
+        speakingSid = submitted.get(target).id;
+        lastProgressAt = System.currentTimeMillis();
+        // Paused: the cursor moved but nothing speaks, and no `start` may be
+        // reported — a start event means "now talking", which would put the bar
+        // back into playing.
+        if (!paused) submitFrom(target);
+    }
+
+    /** Recovers a run whose engine stopped reporting but never said so. */
+    private void restartCurrent() {
+        if (submitted.isEmpty()) {
+            emit("idle", "", "drained", null);
+            return;
+        }
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Exception e) {
+                Log.w(TAG, "restart stop failed", e);
+            }
+        }
+        inflight = 0;
+        submitFrom(cursor >= 0 ? cursor : 0);
+    }
+
+    private void submitFrom(int from) {
+        if (tts == null) return;
+        acquireFocus();
+        startSession();
+        tts.setSpeechRate(rate);
+        for (int i = from; i < submitted.size(); i++) {
+            Item it = submitted.get(i);
+            Bundle params = new Bundle();
+            int rc = tts.speak(it.text, TextToSpeech.QUEUE_ADD, params, it.id);
+            if (rc == TextToSpeech.ERROR) {
+                emit("error", it.id, "speak_failed", null);
+                continue;
+            }
+            inflight++;
+        }
+        lastProgressAt = System.currentTimeMillis();
     }
 
     /** Voices the engine exposes, for a 音色 picker. Empty until initialised. */
@@ -362,13 +581,20 @@ public class TtsBridge {
         acquireFocus();
         startSession();
         tts.setSpeechRate(rate);
+        // Remembered before it is spoken, because everything that comes later —
+        // skipping, resuming, recovering — needs the text to rebuild the queue.
+        submitted.add(new Item(id, text));
+        if (paused) paused = false;
+        if (cursor < 0) cursor = submitted.size() - 1;
         Bundle params = new Bundle();
         int rc = tts.speak(text, TextToSpeech.QUEUE_ADD, params, id);
         if (rc == TextToSpeech.ERROR) {
+            submitted.remove(submitted.size() - 1);
             emit("error", id, "speak_failed", null);
             return;
         }
         inflight++;
+        lastProgressAt = System.currentTimeMillis();
     }
 
     private void stopInternal(String reason) {
@@ -377,6 +603,10 @@ public class TtsBridge {
         inflight = 0;
         speakingSid = "";
         sessionActive = false;
+        paused = false;
+        resumeOnFocus = false;
+        submitted.clear();
+        cursor = -1;
         main.removeCallbacks(drainGrace);
         if (tts != null) {
             try {
@@ -399,6 +629,9 @@ public class TtsBridge {
             holdWakeLock();
             // The truth JS cannot get while it is frozen (see speakingSid).
             speakingSid = utteranceId == null ? "" : utteranceId;
+            // Where the media buttons act, and the reset the watchdog needs.
+            cursor = indexOf(utteranceId, cursor >= 0 ? cursor : 0);
+            lastProgressAt = System.currentTimeMillis();
             emit("start", utteranceId, null, null);
         }
 
@@ -412,6 +645,14 @@ public class TtsBridge {
             finished(utteranceId, "engine_error");
         }
 
+        // API 26+. The strongest evidence that the engine is alive: a sentence
+        // can run thirty seconds, and the watchdog must not mistake "reading a
+        // long paragraph" for "the engine died".
+        @Override
+        public void onRangeStart(String utteranceId, int start, int end, int frame) {
+            lastProgressAt = System.currentTimeMillis();
+        }
+
         // API 23+: also fires for a stop(), so `finished` must tolerate the
         // duplicate report an onDone + onStop pair can produce.
         @Override
@@ -420,17 +661,39 @@ public class TtsBridge {
         }
     };
 
+    /** Position of `id` in the mirror, searching forward from `from` and then
+     *  from the top: a skip rebuilds the list in the same order, but a repeated
+     *  id (a chapter read twice) must not send the cursor backwards. */
+    private int indexOf(String id, int from) {
+        if (id == null) return cursor;
+        for (int i = Math.max(0, from); i < submitted.size(); i++) {
+            if (submitted.get(i).id.equals(id)) return i;
+        }
+        for (int i = 0; i < submitted.size(); i++) {
+            if (submitted.get(i).id.equals(id)) return i;
+        }
+        return cursor;
+    }
+
     private void finished(String utteranceId, String err) {
         if (err != null) {
             emit("error", utteranceId, err, null);
         } else {
             emit("done", utteranceId, null, null);
         }
+        lastProgressAt = System.currentTimeMillis();
         if (inflight > 0) inflight--;
         if (inflight == 0 && pending.isEmpty()) {
             // Nothing is sounding and nothing is queued: whatever JS does next,
             // there is no sentence to point at.
             speakingSid = "";
+            if (!paused) {
+                // The queue is spent, so the mirror is too. Keeping it would let
+                // a "next" after the book ended jump back into text the reader
+                // has already heard.
+                submitted.clear();
+                cursor = -1;
+            }
             // The queue ran dry, but the reader has not asked to stop: what
             // comes next is a chapter fetch and a re-render, and the process has
             // to stay awake and foreground through it. Dropping focus and the
@@ -474,11 +737,31 @@ public class TtsBridge {
         focusHeld = false;
     }
 
+    /** The watchdog's body: a sentence that has been "in flight" for a minute
+     *  without a single range callback means the engine stopped talking without
+     *  telling us — a killed process, a lost audio route. Restart the current
+     *  sentence instead of letting the page sit forever on a silent engine. */
+    private void watchdogTick() {
+        if (!watchdogOn) return;
+        if (sessionActive && !paused && inflight > 0
+                && System.currentTimeMillis() - lastProgressAt > STALL_MS) {
+            Log.w(TAG, "engine silent for " + (System.currentTimeMillis() - lastProgressAt)
+                    + "ms, restarting the sentence");
+            emit("error", "", "engine_stalled", null);
+            restartCurrent();
+        }
+        main.postDelayed(watchdog, 10_000);
+    }
+
     /** Keeps the process alive (and the notification honest) while reading
      * continues with the screen off. Reused WailsForegroundService, which now
      * also carries the media session and the notification's buttons. */
     private void startSession() {
         holdWakeLock();
+        if (!watchdogOn) {
+            watchdogOn = true;
+            main.postDelayed(watchdog, 10_000);
+        }
         if (speakingSession) return;
         speakingSession = true;
         askForNotificationPermission();
@@ -551,6 +834,8 @@ public class TtsBridge {
 
     private void endSession() {
         main.removeCallbacks(drainGrace);
+        watchdogOn = false;
+        main.removeCallbacks(watchdog);
         releaseWakeLock();
         if (!speakingSession) return;
         speakingSession = false;

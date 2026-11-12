@@ -176,14 +176,20 @@ async function main() {
     );
   const speaks = () => page.evaluate(() => window.__tts.calls.filter((c) => c.m === 'speak').length);
   /** The screen went off and the engine read on: JS was told nothing, the bridge
-   *  knows. `sid` empty means the queue ran out. */
-  const frozenVoice = (sid, speaking = true) =>
+   *  knows. The id carries its chapter (`cid:index`), and "" means the queue ran
+   *  out. */
+  const frozenVoice = (n, speaking = true) =>
     page.evaluate(
       ({ sid, speaking }) => {
-        window.__tts.position = { ...window.__tts.position, sid: String(sid), speaking };
+        window.__tts.position = {
+          ...window.__tts.position,
+          sid,
+          speaking,
+          active: sid !== '' || speaking,
+        };
         document.dispatchEvent(new Event('visibilitychange'));
       },
-      { sid, speaking },
+      { sid: n === '' ? '' : `${CHAPTER.id}:${n}`, speaking },
     );
 
   // Start listening the way the phone chrome does.

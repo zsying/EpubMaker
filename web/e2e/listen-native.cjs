@@ -171,13 +171,16 @@ async function main() {
   check('the system engine is fed the chapter', speaks.length > 0, `${speaks.length} sentence(s)`);
   check(
     'the first sentence queued is the chapter opening',
-    speaks.length > 0 && String(speaks[0].args[0]) === '0',
+    speaks.length > 0 && String(speaks[0].args[0]) === `${CHAPTER.id}:0`,
     speaks.length ? `sid=${speaks[0].args[0]}` : '',
   );
 
   // Move the voice forward the way the engine does, so 上一句/下一句 have a
   // nonzero position to work from.
-  await page.evaluate(() => window.__epubTts && window.__epubTts({ type: 'start', sid: '3' }));
+  await page.evaluate(
+    (sid) => window.__epubTts && window.__epubTts({ type: 'start', sid }),
+    `${CHAPTER.id}:3`,
+  );
   await page.waitForTimeout(120);
 
   // T2: play/pause from the notification.
@@ -217,7 +220,7 @@ async function main() {
   const afterNextSpeaks = (await tts()).filter((c) => c.m === 'speak');
   check(
     'next queues the following sentence',
-    afterNextSpeaks.some((c) => String(c.args[0]) === '4'),
+    afterNextSpeaks.some((c) => String(c.args[0]) === `${CHAPTER.id}:4`),
     afterNextSpeaks.map((c) => c.args[0]).join(','),
   );
 
@@ -227,7 +230,7 @@ async function main() {
   const afterPrev = (await tts()).filter((c) => c.m === 'speak');
   check(
     'prev queues the previous sentence',
-    afterPrev.some((c) => String(c.args[0]) === '3'),
+    afterPrev.some((c) => String(c.args[0]) === `${CHAPTER.id}:3`),
     afterPrev.map((c) => c.args[0]).join(','),
   );
 

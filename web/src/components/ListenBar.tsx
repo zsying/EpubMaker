@@ -78,6 +78,23 @@ function IconSliders() {
   );
 }
 
+/** Where the voice is. A target rather than an arrow: it does not go back a
+ *  page, it goes to the sentence being read, which may be several pages away. */
+function IconTarget() {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+      <circle cx="12" cy="12" r="7" stroke="currentColor" strokeWidth="1.8" fill="none" />
+      <circle cx="12" cy="12" r="2.3" fill="currentColor" />
+      <path
+        d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export default function ListenBar({
   title,
   playing,
@@ -126,6 +143,20 @@ export default function ListenBar({
             : '回到朗读'}
         </div>
       </div>
+      {/* The way back, as a control rather than a line of small print. It is
+          always on the bar — a reader who has just turned away should not have
+          to find out that the place to press only appears once they are lost —
+          and it is disabled while the page is already following, which is its
+          honest state rather than a hidden one. */}
+      <button
+        className="lb-btn lb-return"
+        onClick={onFollow}
+        disabled={following}
+        aria-label="回到听读位置"
+        title={following ? '正在跟随朗读' : '回到正在朗读的句子'}
+      >
+        <IconTarget />
+      </button>
       <button className="lb-btn" onClick={onPrev} aria-label="上一句">
         <IconPrev />
       </button>

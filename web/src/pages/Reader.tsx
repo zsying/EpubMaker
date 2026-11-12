@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -37,7 +38,7 @@ import {
   textNodeAt,
 } from '../sentence';
 import { speakWord } from '../speech';
-import { publishNowPlaying, type NowPlaying } from '../readAloud';
+import { chapterSpans, publishNowPlaying, type NowPlaying, type Span } from '../readAloud';
 import ListenBar from '../components/ListenBar';
 import {
   MODE_KEY,
@@ -1514,7 +1515,13 @@ export default function Reader() {
     // page" is describing the end of a chain the log can already have: the
     // offset here, then whatever the next mount resolved it to (ADR-60).
     const flush = (why: string) => {
-      const off = offsetForPage(pageIndex);
+      // While 听书 is reading, the book's one position is the sentence being
+      // heard: writing the page here would overwrite it with wherever the eyes
+      // are, and the two disagree the moment the reader turns a page to look at
+      // something else. The session writes that position (see
+      // `writeListenProgress`); this only has to not fight it.
+      const voice = voicePosRef.current;
+      const off = voice && voice.cid === current ? voice.off : offsetForPage(pageIndex);
       readerLog('debug', '保存进度', {
         why,
         cid: shortId(current),
@@ -1551,7 +1558,10 @@ export default function Reader() {
     if (!scroller) return;
     let timer = 0;
     const saveNow = (why: string) => {
-      const off = offsetAtViewportTop();
+      // Same rule as paged mode: while the voice is reading, it owns the
+      // position, and a scroll of the reader's eyes must not overwrite it.
+      const voice = voicePosRef.current;
+      const off = voice && voice.cid === current ? voice.off : offsetAtViewportTop();
       readerLog('debug', '保存进度', { why, mode: 'scroll', cid: shortId(current), off });
       api.saveProgress(id, current, off, 1).catch(() => {});
     };
@@ -1599,6 +1609,59 @@ export default function Reader() {
     : 0;
   const laidOut = sheetWidth > 0 && contentWidth > 0;
 
+  /* ---- 听书: what the voice needs from the book ------------------------- */
+
+  /** Where the voice is, as a reading position. The page's own writers read it
+   *  while a session is reading so the book keeps one record with one meaning —
+   *  the sentence being heard, not the page the eyes wandered to. */
+  const voicePosRef = useRef<{ cid: string; off: number } | null>(null);
+  const pageCountLive = useRef(1);
+  pageCountLive.current = pageCount;
+
+  const chapterAfter = useCallback(
+    (cid: string) => {
+      const i = chapters.findIndex((c) => c.id === cid);
+      return i >= 0 && i < chapters.length - 1 ? chapters[i + 1] : null;
+    },
+    [chapters],
+  );
+
+  /** Speakable text of a chapter that is not on screen. The engine's queue has
+   *  to outlive the page — that is what keeps a screen-off session reading past
+   *  a chapter boundary — so the chapter after this one is rendered and split
+   *  ahead of time. Shares `peekCache` with the chapter turn: both want the
+   *  same sanitised HTML of a neighbour. */
+  const loadSpanList = useCallback(
+    async (cid: string): Promise<Span[] | null> => {
+      const cached = peekCache.current.get(cid);
+      if (cached) return chapterSpans(cached);
+      try {
+        const r = await api.renderChapter(id, cid);
+        const clean = DOMPurify.sanitize(r.html, CHAPTER_PURIFY);
+        if (peekCache.current.size > 3) peekCache.current.clear();
+        peekCache.current.set(cid, clean);
+        return chapterSpans(clean);
+      } catch {
+        return null;
+      }
+    },
+    [id],
+  );
+
+  /** The session's write into the one reading record. `cid` may be a chapter
+   *  the page has not opened yet: the voice crossed the boundary while the
+   *  screen was off, and the position belongs to where it is now. */
+  const writeListenProgress = useCallback(
+    (cid: string, off: number, why: string) => {
+      voicePosRef.current = { cid, off };
+      readerLog('debug', '保存进度', { why, cid: shortId(cid), off, from: 'listen' });
+      api
+        .saveProgress(id, cid, off, cid === currentRef.current ? pageCountLive.current : 1)
+        .catch(() => {});
+    },
+    [id],
+  );
+
   /* ---- 听书: the session ---- */
   // Everything the voice needs from this page arrives here, once: the chapter it
   // is reading, the geometry that turns a sentence into a page, and the
@@ -1608,6 +1671,15 @@ export default function Reader() {
   // moving a page is this page's job, not the voice's (ADR-45's line, kept).
   const listenSession = useListenSession({
     html: safeHtml,
+    // The chapter the html in hand belongs to, not the one selected: `current`
+    // moves the moment a chapter is asked for, and the document only arrives a
+    // fetch later. Passing the selected id here would tell the session that the
+    // chapter it can see is the one it cannot yet — and it would then file the
+    // old chapter's sentences under the new chapter's id.
+    chapterId: htmlChapterRef.current ?? current ?? '',
+    chapterAfter,
+    loadSpans: loadSpanList,
+    onProgress: writeListenProgress,
     contentRef,
     stageRef,
     mainRef,
@@ -1651,6 +1723,12 @@ export default function Reader() {
     recentScrollWasOurs,
     noteOwnScroll,
   } = listenSession;
+
+  // Once the session is over the page owns the position again, with whatever
+  // the reader is looking at.
+  useEffect(() => {
+    if (!listen) voicePosRef.current = null;
+  }, [listen]);
 
   // Starting 听书 hands the bottom of the screen over to the player. The tab row
   // is what the reader just used, and leaving it up stacks two bars for one
@@ -2581,8 +2659,16 @@ export default function Reader() {
     if (current) {
       // Scrolling has no page index, so the anchor has to come from the text at
       // the top of the pane — writing 0 here is what made "last read" always
-      // mean "start of the chapter".
-      const off = mode === 'paged' ? offsetForPage(pageIndex) : offsetAtViewportTop();
+      // mean "start of the chapter". While 听书 is reading, the position is the
+      // sentence being heard: the reader leaving the book is not a statement
+      // that they moved to the page their eyes ended up on.
+      const voice = voicePosRef.current;
+      const off =
+        voice && voice.cid === current
+          ? voice.off
+          : mode === 'paged'
+            ? offsetForPage(pageIndex)
+            : offsetAtViewportTop();
       const total = mode === 'paged' ? pageCount : 1;
       api.saveProgress(id, current, off, total).catch(() => {});
     }
