@@ -7680,6 +7680,19 @@ html[data-app-theme='midnight'] .turn-veil-band {
      page does, or it visibly trails the voice by one turn. */
 }
 
+/* 听书: the text is an output, not a target. Nothing in this mode wants a
+   selection — the toolbar that follows one floats over the page and over the
+   bar, and a lookup cannot be shown at all without covering the sentence being
+   read. The tap router refuses the gestures as well; this stops the browser
+   from making the selection in the first place, because a selection that is
+   refused afterwards still flashes and still paints ::selection over the text. */
+.reader.listening .reader-content,
+.reader.listening .reader-stage {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 .listen-bar {
   position: fixed;
   left: 50%;

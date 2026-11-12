@@ -1734,12 +1734,19 @@ export default function Reader() {
   // is what the reader just used, and leaving it up stacks two bars for one
   // control — the player sits 158 px higher only to clear a row that is not
   // doing anything. Closing the chrome here rather than in the tap handler
-  // covers every way in (the tab, the AI sheet, the listen sheet) with one rule;
-  // it is a handover, not a lock, so a tap on the page still brings it back.
+  // covers every way in (the tab, the AI sheet, the listen sheet) with one rule.
+  // It used to be a handover rather than a lock ("a tap still brings it back");
+  // while listening it is a lock, because the tap no longer opens anything.
   const listening = !!listen;
   useEffect(() => {
     if (listening) setChromeOpen(false);
   }, [listening]);
+  // Back closes the mode before it closes the book. 听书 is a mode the reader
+  // turned on, and on Android a hardware back closes the newest layer — so the
+  // first press ends the session and puts the normal reader back, and only the
+  // next one leaves the book. Without this the first press left the book with
+  // the voice still talking in a page that no longer exists.
+  useBackClose(listening, stopListen);
 
   /* ---- the neighbouring chapter's page, laid out before it is needed ---- */
   // A chapter turn only slides if there is a page to slide in, and that page has
@@ -2254,6 +2261,22 @@ export default function Reader() {
     // the timestamp is how a synthesised click is kept out of it.
     tapAtRef.current = Date.now();
     const el = document.elementFromPoint(x, y) as HTMLElement | null;
+    // 听书 turns the page into an output. A tap used to do four things to the
+    // text — open the card, open an annotation, follow a footnote, raise the
+    // chrome — and every one of them is wrong here: the card and the toolbar
+    // cover the paragraph the voice is reading, the chrome covers the whole
+    // page, and a footnote link re-queues the chapter under the reader's feet.
+    // Turning pages is kept (the swipe always was, the tap zone when the reader
+    // switched it on, because that is a page turn and not a menu); everything
+    // else belongs to the bar. Getting out is deliberate: ✕ ends the session,
+    // and the hardware back does the same before it goes on to leave the book.
+    if (listen) {
+      if (tapTurn && mode === 'paged' && !preview) {
+        const dir = tapTurnZoneAt(x);
+        if (dir !== 0) turn(dir);
+      }
+      return;
+    }
     // The dictionary card is a floating layer over the text: a tap outside it
     // dismisses it, a tap inside it belongs to the card (its buttons get real
     // clicks; blank spots must neither look up the text beneath nor toggle the
@@ -2384,7 +2407,11 @@ export default function Reader() {
     },
     onSelectWord: selectWord,
     onSelectionStart: releaseSelection,
-    hitWord: wordHitAt,
+    // 听书: a hold has nothing to select. A selection here paints over the
+    // sentence being read and its toolbar floats over the bar; returning no hit
+    // also keeps the long press from arming, so it ends as a tap that the router
+    // already refuses to turn into anything.
+    hitWord: (x, y, allowCJK) => (listen ? null : wordHitAt(x, y, allowCJK)),
   });
   const { turn } = pageTurns;
 
@@ -4476,7 +4503,7 @@ export default function Reader() {
 
   if (mode === 'scroll') {
     return (
-      <div className="reader">
+      <div className={`reader${listen ? ' listening' : ''}`}>
         <aside className="toc">
           <div className="toc-head">
             {hasNav ? <TocSeg view={tocView} onChange={setTocView} /> : <span>目录</span>}
@@ -4604,7 +4631,8 @@ export default function Reader() {
       className={
         'reader reader-paged' +
         (tocDocked ? ' toc-docked' : '') +
-        (fillLayout ? ' reader-fill' : '')
+        (fillLayout ? ' reader-fill' : '') +
+        (listen ? ' listening' : '')
       }
       ref={readerRef}
     >

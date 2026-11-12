@@ -97,6 +97,9 @@
     **长按没命中仍算一次点按**（`lpArmed` / `lpFired` 两个变量，只有后者能吞掉点按）。
     不要再引入"左右边 = 翻页"或"顶/底边距带 = 开合工具条"——那正是"歪一点就翻页"的来源，
     几何与理由见 ADR-43。`turnZoneAt()` 的 14px 带只服务鼠标拖动，触摸路径不调用它。
+    **唯一的例外是听书**：会话期间点击与长按一律不作数，只留翻页，出口是听书栏 ✕ 与硬件返回
+    （先退听书、再退书）。那不是"漏了 tap 等价物"，而是页面此刻是输出不是输入——别按本条把它
+    修回去，理由与对照组见 ADR-65。
     横向 swipe 由原生非 passive 监听实现（`touchmove` 必须能 `preventDefault`，配合
     `.reader-paged .reader-stage { touch-action: pan-y }`，**不要**改成 React 的 onTouchMove，
     那是 passive 的）。**手势 handler 读 ref，不读闭包**：`pageIndex`/`pageCount`/邻居章节

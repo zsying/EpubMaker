@@ -183,11 +183,14 @@ async function main() {
   });
   check('no tab row is drawn under the player', !painted.visible, JSON.stringify(painted));
 
-  // The handover is not a lock: the reader can still ask for the chrome.
+  // The handover is a lock now (ADR-65): while the voice is reading, a tap on
+  // the page must not bring the chrome back. It used to — this assertion had
+  // the opposite sign, and that is exactly what made 听书 unusable with a
+  // finger on the glass: every accidental touch covered the page with menus.
   await page.evaluate(([x, y]) => window.__tap(x, y), [box.x, box.y]);
   await page.waitForTimeout(500);
   const reopened = await chromeState();
-  check('tapping the page brings the chrome back', reopened.hidden === false, JSON.stringify(reopened));
+  check('a tap on the page leaves the chrome down', reopened.hidden === true, JSON.stringify(reopened));
 
   const failed = results.filter((r) => !r.ok).length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
