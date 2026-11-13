@@ -93,6 +93,10 @@ const CLOSER = /["'”’）)」』】〕]/;
  * hears as a beat: clause punctuation, ellipsis, em dash. */
 const SOFT = /[，、,:：；;…—]/;
 
+/** A character a voice can actually say. A span without one is a leftover —
+ * see `mergeMuteSpans`. */
+const SPEAKABLE = /[\p{L}\p{N}]/u;
+
 /** Longest text handed to a single utterance. Cloud voices bill and stall by
  * length; the system engine's prosody also drifts on very long input, and a
  * 100-character cap is roughly one comfortable breath. */
@@ -141,6 +145,56 @@ function pushSegment(out: Span[], start: number, raw: string) {
     t = t.slice(at);
   }
   pushTrimmed(out, s, t);
+}
+
+/**
+ * Joins spans that hold nothing a voice can say to the sentence beside them.
+ *
+ * The splitter cuts *before* the first character after a terminator that is
+ * neither a terminator nor a closing quote, so a line ending in two marks —
+ * "他停下脚步。、", a paragraph that is a bare 顿号 from a txt-converted book —
+ * leaves the second mark behind as a span of its own. That span is unreadable,
+ * and both engines fail on it in their own way: the phone's engine reports
+ * neither `start` nor `done` (the reading stops there, silently), and the
+ * online voice answers with no audio, which the player treats as three failed
+ * attempts and then closes the session on.
+ *
+ * Merged into the sentence before it, the leftover is read as the pause it
+ * already was, and no character is dropped on the way — offsets still cover it,
+ * so the band and the progress record keep pointing at real text.
+ *
+ * A mute span at the very start of a chapter has no sentence before it; it
+ * waits and joins the first one that comes. A chapter with nothing but marks
+ * yields no spans at all, which `startListen` already answers with "这一章没有
+ * 可朗读的文字".
+ */
+function mergeMuteSpans(spans: Span[]): Span[] {
+  const out: Span[] = [];
+  let lead: Span | null = null;
+  for (const s of spans) {
+    if (SPEAKABLE.test(s.text)) {
+      if (lead) {
+        out.push({ start: lead.start, end: s.end, text: lead.text + s.text });
+        lead = null;
+      } else {
+        out.push(s);
+      }
+      continue;
+    }
+    const prev = out[out.length - 1];
+    if (prev) {
+      // Same sentence, one range: the gap between them is whitespace, and the
+      // marks belong after the words they follow.
+      prev.end = s.end;
+      prev.text += s.text;
+    } else if (lead) {
+      lead.end = s.end;
+      lead.text += s.text;
+    } else {
+      lead = { ...s };
+    }
+  }
+  return out;
 }
 
 /**
@@ -196,7 +250,7 @@ export function chapterSpans(html: string): Span[] {
     offset += text.length;
   }
   cut();
-  return out;
+  return mergeMuteSpans(out);
 }
 
 /** Index of the span containing `offset` — the sentence being read when the

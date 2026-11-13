@@ -3191,3 +3191,35 @@ Java→Go 有通用入口（`handleRuntimeCall`），**Go→Java 没有**——�
 点按，没有会话时必须弹出单词卡，否则 Q1 的"没弹"证明不了任何事。Q4 直接断言
 `getSelection()` 为空且无 `.sel-toolbar`；Q8 断言第一次返回 `handled=true` 且仍在 `/read`，
 第二次才回到 `/`。
+
+## ADR-66 在线音色：一条连接读一章，不是一句一次握手
+
+**症状。** 黑屏听久了，句与句之间的空隙越来越长。翻设备日志：`edge slow` 从开局的 1.5–1.8 秒
+涨到 9–14 秒，中间还夹着 `dial tcp: lookup speech.platform.bing.com: no such host`；而页面侧的
+`静默` 均值一直是 2ms——取音被预取掩盖着，一旦掩盖不住，露出来的就是几秒的静音。
+
+**为什么。** `TtsEdge` 每句 `websocket.Dial` 一次、`defer conn.CloseNow()`：DNS、TCP、TLS、
+upgrade 全部每句重付。暖网络下这就是 `edge slow` 里那条恒定的 1.5 秒地板（阈值恰好也是 1500ms，
+所以每条都刚好越过）；息屏后预取窗口（4 句）一次性并发四拨，把睡着的射频连着唤醒四次，单拨
+退化成 9–14 秒，DNS 还没醒时直接 `no such host`。
+
+**决定。** 连接留着，按“租借”用：`edgeLease` 取一条闲置连接（没有就拨一条），一个回合用完
+`edgeReturn` 放回。池子 3 条——预取窗口是 4，够覆盖一次突发，又小到走开时没有东西要清理。
+两个约束写在代码里：
+
+- **一条连接同一时刻只给一个调用者。** 播放器会并发预取几句，两个写者往一条 WebSocket 上写会
+  交错，各自读到对方的音频。`TestTtsEdgeConcurrentSentences` 让四个调用者并发跑，每个都必须拿回
+  自己那句。
+- **闲置 4 分钟退休**（`edgeConnMaxAge`）。URL 上的 `Sec-MS-GEC` 是 5 分钟一桶，端点对一条活得
+  太久的连接会怎么处置无从得知；每几分钟重拨一次的代价可以忽略。
+
+**失败只重拨一次。** 保留的连接可能被端点回收（`TestTtsEdgeRedialsAfterTheEndpointHungUp` 让
+服务端每回合后断开，客户端必须自己重拨）。但只重拨一次：真断网时要报告，不能在循环里转。
+
+**还带了一个防串台的东西。** 共用连接时，上一句迟到的音频帧可能被当成这一句的音频。每回合生成
+新的 `X-RequestId`，二进制帧头里带着它的才收；帧头一个字都不带时照收——头是端点的自由，不是
+我们的契约。
+
+**证据。** `tts_test.go` 三个本地服务器的用例（`httptest` + `coder/websocket.Accept`，握手次数
+就是断言对象，不依赖微软那台机器）；真端点那边 `EPUBMAKER_TTS=1 go test ./internal/app -run
+TestTtsEdge` 两句 1.97 秒跑完——改前每句一次握手，两句至少 3 秒。
