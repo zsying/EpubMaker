@@ -145,6 +145,39 @@ func edgeFrame(headers string, payload []byte) []byte {
 	return out
 }
 
+// newSilentEdge stands in for a connection that goes quiet: the upgrade
+// succeeds and the request frames are accepted, but no audio ever comes back.
+// From the client's side a sleeping radio looks exactly like this — and the
+// device log of 2026-11-16 07:48 has two turns sitting in that state, one for
+// 8.2s and one for the full 45s budget, while the listener heard nothing.
+func newSilentEdge(t *testing.T) *fakeEdge {
+	t.Helper()
+	f := &fakeEdge{}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		f.handshakes.Add(1)
+		defer c.CloseNow()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+			// Deliberately no answer. Reading on keeps the socket open, so the
+			// client is waiting on a live connection that never speaks.
+		}
+	}))
+	t.Cleanup(f.Close)
+	old := edgeEndpoint
+	edgeEndpoint = strings.Replace(f.URL, "http://", "ws://", 1)
+	t.Cleanup(func() { edgeEndpoint = old })
+	resetEdgePool()
+	return f
+}
+
 // edgeRequestID is the turn id out of a text frame's headers, so the audio
 // frame can name the turn it belongs to — the way the real endpoint does.
 func edgeRequestID(text string) string {
@@ -168,6 +201,32 @@ func speech(t *testing.T, b64 string) string {
 		t.Fatalf("base64: %v", err)
 	}
 	return string(raw)
+}
+
+// TestTtsEdgeGivesUpOnASilentTurn: a connection that takes the request and then
+// goes quiet has to be abandoned in seconds, not waited on. The 2026-11-16
+// device log has two turns in exactly that state — 8174ms and 45033ms — and the
+// chapter went silent for over a minute because the prefetch window was sitting
+// on them.
+//
+// The budget it must not spend is the connection's own 45s: that one has to
+// cover a cold dial plus a long sentence, so it cannot also be the thing that
+// notices a turn nobody is answering.
+func TestTtsEdgeGivesUpOnASilentTurn(t *testing.T) {
+	f := newSilentEdge(t)
+	b := &Backend{}
+	start := time.Now()
+	_, err := b.TtsEdge("第一句。", "zh-CN-XiaoxiaoNeural", 1)
+	took := time.Since(start)
+	if err == nil {
+		t.Fatal("a silent endpoint returned audio")
+	}
+	if took > 10*time.Second {
+		t.Fatalf("waited %v on a silent turn (want the lease and its one redial to each "+
+			"give up on the first frame, in seconds): %v", took, err)
+	}
+	t.Logf("gave up after %v over %d handshakes: %v", took.Round(time.Millisecond),
+		f.handshakes.Load(), err)
 }
 
 // TestTtsEdgeReusesConnection: three sentences in a row are one handshake.

@@ -115,9 +115,10 @@ func (b *Backend) TtsEdge(text, voice string, rate float64) (out string, err err
 		}
 	}()
 
-	// 45s: a cold connection plus a long sentence. A sentence that takes longer
-	// than this is not worth waiting for — the caller reports it and moves on.
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	// 20s: the hard ceiling on one sentence, cold dial and transfer included. It
+	// is not the thing that notices a turn nobody is answering — edgeFirstFrame
+	// does that — so it can stay generous.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	conn, err := edgeLease(ctx)
@@ -135,7 +136,7 @@ func (b *Backend) TtsEdge(text, voice string, rate float64) (out string, err err
 	// a network that is really gone must be reported, not retried in circles.
 	fresh, dialErr := edgeDial(ctx)
 	if dialErr != nil {
-		return "", err
+		return "", fmt.Errorf("%w（重拨也失败: %v）", err, dialErr)
 	}
 	out, err = edgeSynth(ctx, fresh, voice, rate, text)
 	if err != nil {
@@ -215,15 +216,35 @@ func edgeSynth(ctx context.Context, e *edgeConn, voice string, rate float64, tex
 	}
 
 	var audio []byte
+	// The first frame is what proves this turn is being served. A socket can be
+	// open, have swallowed the request, and never speak: an idle connection the
+	// endpoint has quietly dropped, a half-open TCP the phone's radio lost while
+	// it slept. Nothing on that socket returns a read error by itself, so waiting
+	// on the sentence's whole budget is how a dead turn turns into silence you
+	// can hear — 8174ms and then 45033ms in the 2026-11-16 log, which together
+	// held the prefetch window for over a minute.
+	readCtx, firstFrame := context.WithTimeout(ctx, edgeFirstFrame)
+	defer firstFrame()
+	waiting := true
 	for {
-		typ, data, err := conn.Read(ctx)
+		typ, data, err := conn.Read(readCtx)
 		if err != nil {
 			if len(audio) > 0 {
 				// The stream can be cut after the last audio frame; what was
 				// received is still a playable mp3.
 				break
 			}
+			if waiting {
+				return "", fmt.Errorf("语音服务没有回音: %w", err)
+			}
 			return "", fmt.Errorf("语音服务无响应: %w", err)
+		}
+		if waiting {
+			// Anything at all — turn.start, the first audio frame — means the
+			// connection is alive, so the rest of the turn gets the full budget.
+			waiting = false
+			readCtx = ctx
+			firstFrame()
 		}
 		if typ == websocket.MessageBinary {
 			if chunk, header, ok := edgeAudioChunk(data); ok {
@@ -278,6 +299,12 @@ const (
 	// a connection that lived too long is more likely to be refused than
 	// reused, and re-dialling once every few minutes costs nothing.
 	edgeConnMaxAge = 4 * time.Minute
+	// edgeFirstFrame is how long a turn may go without answering at all. A warm
+	// sentence starts streaming well inside a second (the slowest in the
+	// 2026-11-16 log is 1002ms end to end), so this is a connection question,
+	// not a speed one: past it the turn is assumed to be on a socket that will
+	// never speak, and one redial is far cheaper than the silence.
+	edgeFirstFrame = 2500 * time.Millisecond
 )
 
 type edgeConn struct {
