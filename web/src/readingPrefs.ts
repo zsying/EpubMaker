@@ -186,3 +186,20 @@ export const TAP_TURN_PCT = 18;
 export function tapTurnEnabled(): boolean {
   return localStorage.getItem(TAP_TURN_KEY) === '1';
 }
+
+/**
+ * 听书 holds the screen on while it is playing.
+ *
+ * On by default, because the alternative is what the phone does on its own: the
+ * screen goes off, the WebView is frozen, and the reading stops — silently, and
+ * only ever after the reader has stopped watching. The cost is real (an OLED
+ * screen lit for an hour is not free) but it is the cost of the feature the
+ * reader asked for by starting a session; `'0'` is there for pocket listening,
+ * where the screen is wasted and the phone's engine — which keeps its queue
+ * natively — is the right choice anyway.
+ */
+export const KEEP_AWAKE_KEY = 'epubmaker.listen.keepAwake';
+
+export function keepAwakeEnabled(): boolean {
+  return localStorage.getItem(KEEP_AWAKE_KEY) !== '0';
+}

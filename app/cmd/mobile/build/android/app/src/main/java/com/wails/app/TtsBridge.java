@@ -743,6 +743,15 @@ public class TtsBridge {
      *  sentence instead of letting the page sit forever on a silent engine. */
     private void watchdogTick() {
         if (!watchdogOn) return;
+        // The lock carries a timeout (a crash must not leave it behind), so
+        // something has to keep refreshing it for as long as there is a
+        // session. Only `speak()` and `startSession()` did — which is every
+        // sentence for the phone's engine and exactly once for the online
+        // voice, since that one plays an <audio> element and never speaks
+        // through here. Ten minutes into a screen-off session the lock lapsed,
+        // the CPU was free to suspend, and the whole app stopped writing
+        // anything until the phone was picked up again.
+        if (sessionActive && !paused) holdWakeLock();
         if (sessionActive && !paused && inflight > 0
                 && System.currentTimeMillis() - lastProgressAt > STALL_MS) {
             Log.w(TAG, "engine silent for " + (System.currentTimeMillis() - lastProgressAt)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { api } from './api';
+import { api, setKeepAwake } from './api';
 import type { Chapter } from './api';
 import { textNodeAt } from './sentence';
 import { toast } from './toast';
@@ -26,7 +26,7 @@ import {
   type TtsEngine,
   type TtsEvent,
 } from './readAloud';
-import type { AppTheme, ReadMode } from './readingPrefs';
+import { keepAwakeEnabled, type AppTheme, type ReadMode } from './readingPrefs';
 
 // 听书 — the session that reads a chapter aloud, one sentence at a time.
 //
@@ -248,6 +248,43 @@ export function useListenSession(args: ListenSessionArgs) {
    * what the widget actually shows, not on the object identity. */
   const nowPlayingRef = useRef('');
 
+  /** Whether 听书 is holding the screen on right now. Kept in a ref as well as
+   * derived from `listen` because the release has to happen on unmount, where
+   * the state is already gone. */
+  const keepAwakeRef = useRef(false);
+
+  // Screen on while the voice is speaking, off the moment it stops.
+  //
+  // The phone's own engine can read with the screen off because its queue and
+  // its cursor live in the native bridge. Neither engine can keep the *page*
+  // awake: a WebView whose screen went off is frozen, and a frozen page never
+  // asks for the next sentence nor hands over the next chapter. A device log
+  // from 2026-11-17 shows what that looks like from the outside — the online
+  // voice, screen off at 07:59, fifteen minutes in which the process wrote not
+  // one line, and the reading resuming the second the phone was unlocked.
+  //
+  // Paused is not "listening": a session the reader parked should let the
+  // phone sleep, and the media notification's play button still works from a
+  // dark screen (the bridge holds the command, the flag only keeps the glass
+  // lit).
+  const speaking = listen !== null && listen.playing;
+  useEffect(() => {
+    const want = speaking && keepAwakeEnabled();
+    if (want === keepAwakeRef.current) return;
+    keepAwakeRef.current = want;
+    setKeepAwake(want);
+  }, [speaking]);
+  // The reader can leave the page mid-sentence (a back press, a chapter route),
+  // and a flag left behind would keep the phone lit in the shelf.
+  useEffect(
+    () => () => {
+      if (!keepAwakeRef.current) return;
+      keepAwakeRef.current = false;
+      setKeepAwake(false);
+    },
+    [],
+  );
+
   /* ---- 听书: the session ------------------------------------------------ */
 
   function listenVoiceLabel(): string {
@@ -386,7 +423,11 @@ export function useListenSession(args: ListenSessionArgs) {
     // also looks inactive — but "读完了" would be a lie about what happened. The
     // reader pressed nothing, or something took the sound; either way it is
     // still here to resume.
-    ttsLog('info', pos.paused ? '回到应用，已暂停' : '黑屏期间读完，停在这里', `第 ${L.index + 1} 句`);
+    ttsLog(
+      'info',
+      pos.paused ? '回到应用，已暂停' : '黑屏期间读完，停在这里',
+      `第 ${L.index + 1} 句`,
+    );
   }
 
   /** Silences every engine at once. Called before any restart, so a sentence is

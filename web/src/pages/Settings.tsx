@@ -14,8 +14,10 @@ import {
   TURN_SENSITIVITY_LEVELS,
   TAP_TURN_KEY,
   TAP_TURN_PCT,
+  KEEP_AWAKE_KEY,
   appTheme,
   applyAppTheme,
+  keepAwakeEnabled,
   tapTurnEnabled,
   turnLevelPct,
   turnSensitivity,
@@ -60,6 +62,8 @@ export default function Settings() {
   const [turnSens, setTurnSens] = useState<TurnSensitivity>(turnSensitivity);
   // Same switch as the Aa sheet; the reader reads the key on mount.
   const [tapTurn, setTapTurn] = useState(tapTurnEnabled);
+  // Default ON — see keepAwakeEnabled: off is for pocket listening.
+  const [keepAwake, setKeepAwake] = useState(keepAwakeEnabled);
   // Default ON: without it an EPUB's own font-family beats the picked face.
   const [override, setOverride] = useState(() => localStorage.getItem(FONT_OVERRIDE_KEY) !== '0');
   // The diagnostic log's switch lives here; its entries are on their own page.
@@ -219,6 +223,31 @@ export default function Settings() {
                 const next = !tapTurn;
                 localStorage.setItem(TAP_TURN_KEY, next ? '1' : '0');
                 setTapTurn(next);
+              }}
+            >
+              <span className="rd-switch-knob" />
+            </button>
+          </div>
+
+          {/* 听书 holds the screen on. This is the one setting that decides
+              whether a phone can keep reading in the dark at all: with the
+              screen off the page is frozen and the online voice simply stops.
+              On by default; off is for a pocket, where the screen is wasted. */}
+          <div className="st-row">
+            <span className="st-lb">
+              听书时保持屏幕常亮
+              <small>息屏后页面会停读；放口袋里听可关掉省电</small>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={keepAwake}
+              aria-label="听书时保持屏幕常亮"
+              className={`rd-switch${keepAwake ? ' on' : ''}`}
+              onClick={() => {
+                const next = !keepAwake;
+                localStorage.setItem(KEEP_AWAKE_KEY, next ? '1' : '0');
+                setKeepAwake(next);
               }}
             >
               <span className="rd-switch-knob" />

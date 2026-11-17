@@ -823,6 +823,28 @@ export function shareEpubFile(path: string, filename: string): void {
   (window as any).EpubMakerNative.shareExport(path, filename);
 }
 
+/**
+ * Holds the screen on (听书) or lets it sleep again. Android only; a desktop has
+ * no such object, and there the call is simply nothing.
+ *
+ * The screen is the only lever that keeps a reading page *alive*: the phone's
+ * foreground service and wake lock keep the process running, but a WebView
+ * whose screen went off is a frozen WebView, and a frozen page cannot ask for
+ * the next sentence. Both engines suffer it — the system engine's queue lives
+ * in the bridge and survives a freeze, but the page still has to hand over the
+ * next chapter, and the online voice plays through an <audio> element that only
+ * the page can feed.
+ */
+export function setKeepAwake(on: boolean): void {
+  const bridge = (window as any).EpubMakerNative;
+  if (typeof bridge?.setKeepAwake !== 'function') return;
+  try {
+    bridge.setKeepAwake(on ? 1 : 0);
+  } catch {
+    /* the screen flag is a courtesy to the reading, never a dependency */
+  }
+}
+
 export const api = {
   paths: () => call<AppPaths>('Paths'),
 
