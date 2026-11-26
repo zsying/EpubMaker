@@ -1604,9 +1604,16 @@ export default function Reader() {
   prevRef.current = prev;
   const currentRef = useRef<string | null>(current);
   currentRef.current = current;
-  const progressPct = chapters.length
-    ? ((idx + (pageCount ? pageIndex / pageCount : 0)) / chapters.length) * 100
-    : 0;
+  // Whole-book share = chapters already left behind + how far into this one.
+  // A page on screen has been read, so paged mode counts pageIndex + 1; the
+  // old pageIndex/pageCount stopped at (N-1)/N on the last page of the book
+  // (92% for a 13-chapter title), while the shelf credits that page in full.
+  // Scroll mode has no page map — `pageCount` is a placeholder there — so it
+  // keeps the chapter-index reading; adding one would jump a whole chapter on
+  // entry, and its phone chrome shows no share anyway.
+  const withinChapter =
+    mode === 'paged' && pageCount > 0 ? Math.min(1, (pageIndex + 1) / pageCount) : 0;
+  const progressPct = chapters.length ? ((idx + withinChapter) / chapters.length) * 100 : 0;
   const laidOut = sheetWidth > 0 && contentWidth > 0;
 
   /* ---- 听书: what the voice needs from the book ------------------------- */

@@ -952,6 +952,11 @@ class 碰撞构造章全部正常分栏；`pageturn-chapter` 29/29、`pageturn-d
 `idx/count`，13 章的书就永远停在 12/13 = 92%。现在按 `floor(offset/chapterChars * pageCount) + 1`
 折出**已读页数**，最后一页算完整，读到「后记」末尾才是 100%。门禁 `TestListProgressFinishesOnTheLastPage`。
 
+阅读器页脚随后也对齐到同一口径：paged 的"页内比例"改为 `(pageIndex + 1)/pageCount`（屏上这页
+已读），末章末页同样 100%。scroll 没有页图、`pageCount` 只是占位，仍按章索引计，否则一进章就
+跳整章（手机上 scroll 的 chrome 本来也不显示份额）。门禁 `progress-percent` 8 项钉住首屏非满、
+章内递增、末页 100%、退页回落；真机《告别百年》第 7/7 页 100%、第 6/7 页 99%。
+
 **回归：** 四个页面在 390×844 与 1280×900 下滚到底，标题栏 y 坐标保持 20（桌面 76）不变；
 `mobile` 193/193、`aichat` 43/43、`shelf` 20/20、`shelf-tags` 全通过、`vocab-schedule`
 15/15、`logview` 18/18、`llm-prompts` 25/25、`organize-mobile` 12/12、`me-verify` 36/36。
