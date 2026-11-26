@@ -2,8 +2,13 @@ package library
 
 import (
 	"database/sql"
+	stdhtml "html"
+	"regexp"
+	"unicode/utf8"
 
 	"epubmaker-desktop/internal/db"
+	"epubmaker-desktop/internal/html"
+	"epubmaker-desktop/internal/storage"
 )
 
 /* ----------------------------- types ----------------------------- */
@@ -59,8 +64,9 @@ type BookProgress struct {
 }
 
 // ListProgress joins every saved reading position with its chapter index and
-// the book's chapter count. The fraction is idx/count: a reader parked on the
-// second chapter of ten shows exactly the 10% the shelf displays.
+// the book's chapter count. The fraction is idx/count plus the part of that
+// chapter already read: a reader parked on the second chapter of ten shows
+// 10%, and a reader on the last page of the last chapter shows 100%.
 func ListProgress() ([]BookProgress, error) {
 	d, err := db.Open()
 	if err != nil {
@@ -71,7 +77,7 @@ func ListProgress() ([]BookProgress, error) {
 	// back a book id plus its percentage — on a shelf of one, that is the book.
 	frag, fargs := notLockedSQL("b.shelf_id")
 	rows, err := d.Query(`
-		SELECT rp.book_id, c.idx,
+		SELECT rp.book_id, c.idx, c.href, rp.page_count, rp.position_offset,
 		       (SELECT COUNT(*) FROM chapters c2 WHERE c2.book_id = rp.book_id),
 		       rp.updated_at
 		FROM reading_progress rp
@@ -84,15 +90,15 @@ func ListProgress() ([]BookProgress, error) {
 	defer rows.Close()
 	out := []BookProgress{}
 	for rows.Next() {
-		var bookID, updatedAt string
-		var idx, total int
-		if err := rows.Scan(&bookID, &idx, &total, &updatedAt); err != nil {
+		var bookID, href, updatedAt string
+		var idx, pageCount, offset, total int
+		if err := rows.Scan(&bookID, &idx, &href, &pageCount, &offset, &total, &updatedAt); err != nil {
 			return nil, err
 		}
 		if total <= 0 {
 			continue
 		}
-		pct := float64(idx) / float64(total)
+		pct := (float64(idx) + chapterFraction(bookID, href, pageCount, offset)) / float64(total)
 		if pct < 0 {
 			pct = 0
 		} else if pct > 1 {
@@ -101,6 +107,48 @@ func ListProgress() ([]BookProgress, error) {
 		out = append(out, BookProgress{BookID: bookID, Percent: pct, UpdatedAt: updatedAt})
 	}
 	return out, rows.Err()
+}
+
+var (
+	chapterCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+	chapterTagRe     = regexp.MustCompile(`(?s)<[^>]*>`)
+)
+
+// chapterFraction is how far into the saved chapter the reader got, 0..1.
+// The reader stores the first character of the page on screen, so a reader
+// standing on the last of seven pages would otherwise look like they had only
+// reached 86% of that chapter. Turn the character offset into a page number
+// using the chapter's rendered text length — the same "chapters are equally
+// long" estimate the reader uses for its own percentage (ADR-21), carried all
+// the way through the page instead of stopping at the chapter boundary.
+func chapterFraction(bookID, href string, pageCount, offset int) float64 {
+	if pageCount <= 0 || offset <= 0 {
+		return 0
+	}
+	raw, err := storage.ReadContentText(bookID, href)
+	if err != nil {
+		return 0
+	}
+	textLen := renderedTextLength(raw)
+	if textLen <= 0 {
+		return 0
+	}
+	pages := offset*pageCount/textLen + 1
+	if pages < 1 {
+		pages = 1
+	}
+	if pages > pageCount {
+		pages = pageCount
+	}
+	return float64(pages) / float64(pageCount)
+}
+
+// renderedTextLength counts what textContent sees: markup and comments carry
+// no text, entities decode to one character, and whitespace is preserved.
+func renderedTextLength(raw string) int {
+	body := chapterCommentRe.ReplaceAllString(html.ExtractBody(raw), "")
+	body = chapterTagRe.ReplaceAllString(body, "")
+	return utf8.RuneCountInString(stdhtml.UnescapeString(body))
 }
 
 func GetProgress(bookID string) (*ReadingProgress, error) {

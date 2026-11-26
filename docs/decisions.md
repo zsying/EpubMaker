@@ -947,6 +947,11 @@ class 碰撞构造章全部正常分栏；`pageturn-chapter` 29/29、`pageturn-d
 二字的作用是**分清分母**（本章页数 vs 整本书），不是「它按章算」。章被当作等长，所以它是
 估计值。
 
+书架徽标走同一口径，但"页内比例"得从落库的位置反推：阅读器存的是**当前页的首字符**，翻到
+最后一页时 offset 也只到章长的 ~87%（《告别百年》1907/2183，第 7/7 页）。`ListProgress` 若只取
+`idx/count`，13 章的书就永远停在 12/13 = 92%。现在按 `floor(offset/chapterChars * pageCount) + 1`
+折出**已读页数**，最后一页算完整，读到「后记」末尾才是 100%。门禁 `TestListProgressFinishesOnTheLastPage`。
+
 **回归：** 四个页面在 390×844 与 1280×900 下滚到底，标题栏 y 坐标保持 20（桌面 76）不变；
 `mobile` 193/193、`aichat` 43/43、`shelf` 20/20、`shelf-tags` 全通过、`vocab-schedule`
 15/15、`logview` 18/18、`llm-prompts` 25/25、`organize-mobile` 12/12、`me-verify` 36/36。
