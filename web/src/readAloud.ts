@@ -327,6 +327,81 @@ const SLOW_FETCH_MS = 1500;
 /** Silence between two sentences that is long enough to be heard as a stall. */
 const SLOW_GAP_MS = 600;
 
+/* ------------------------------ stall diagnostics --------------------------
+   `record()` runs *after* `play()` returns, so everything between "pushed" and
+   "finished" used to be a blind spot: a hung fetch and a hung `<audio>` both
+   left the log with nothing in it, and they need completely different repairs
+   (win the audio focus back / rebuild the element). The watchers below only
+   *look* — nothing here settles, rejects or retries anything, so a stalled
+   sentence stays stalled. What changes is that the next occurrence says which
+   await it was.
+
+   The first sample is deliberately late: a 110-character sentence legitimately
+   takes twenty seconds to say, and a line for every long sentence would bury
+   the one that matters. A sample is a warning only when nothing is moving —
+   a slow sentence is not a stuck one. */
+const PLAY_WATCH_MS = 15000;
+const PLAY_SAMPLE_MS = 10000;
+const PLAY_SAMPLES_MAX = 12;
+const FETCH_WATCH_MS = 10000;
+const FETCH_SAMPLE_MS = 20000;
+const FETCH_SAMPLES_MAX = 6;
+
+/** Media events worth keeping: each is a state change the element made on its
+ * own, and a wedged element's last event is usually the whole story. */
+const WATCHED_EVENTS = [
+  'playing',
+  'pause',
+  'waiting',
+  'stalled',
+  'suspend',
+  'emptied',
+  'abort',
+  'canplay',
+  'loadedmetadata',
+  'error',
+];
+
+/** Samples a pending operation until it is stopped, then forgets it. Returns
+ * the stop function; the caller wires it to both outcomes.
+ *
+ * Never throws into the caller and never touches the operation itself: a
+ * diagnostic line must not be the reason the reading stops. */
+function watchPending(
+  msg: string,
+  first: number,
+  every: number,
+  max: number,
+  sample: (n: number) => { detail: string; stuck: boolean },
+): () => void {
+  let stopped = false;
+  let n = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (ms: number) => {
+    timer = setTimeout(() => {
+      if (stopped) return;
+      n += 1;
+      let s: { detail: string; stuck: boolean };
+      try {
+        s = sample(n);
+      } catch (e) {
+        s = { detail: `第 ${n} 次采样失败 ${String(e)}`, stuck: true };
+      }
+      try {
+        log(s.stuck ? 'warn' : 'debug', msg, s.detail);
+      } catch {
+        /* where the log goes is the reader's business; never let it break playback */
+      }
+      if (n < max) arm(every);
+    }, ms);
+  };
+  arm(first);
+  return () => {
+    stopped = true;
+    if (timer !== undefined) clearTimeout(timer);
+  };
+}
+
 /** The Android bridge, or null in a desktop / browser host. */
 export function nativeTts(): {
   prepare(): void;
@@ -547,8 +622,28 @@ function fetchAudio(text: string, voice: string, rate: number): Promise<string> 
   const hit = audioCache.get(key);
   if (hit) return hit.p;
   if (!onlineFetch) return Promise.reject(new Error('no fetcher'));
+  const t0 = Date.now();
   const entry: CachedAudio = { p: onlineFetch(text, voice, rate), chars: 0 };
   audioCache.set(key, entry);
+  // A request that never answers is the other half of the blind spot: the
+  // retry budget only counts rejections, and a promise that never settles is
+  // not one. Watched per *request*, not per await, so a prefetch and the pump
+  // waiting on the same promise report it once.
+  const stopWatch = watchPending(
+    '取音未返回',
+    FETCH_WATCH_MS,
+    FETCH_SAMPLE_MS,
+    FETCH_SAMPLES_MAX,
+    (n) => ({
+      // Any request still open after ten seconds is worth knowing about, slow
+      // network or not — the reader is waiting on it either way.
+      stuck: true,
+      detail:
+        `第 ${n} 次采样 · 已 ${Date.now() - t0}ms · ${text.length}字 · ${voice} · 语速 ${rate}` +
+        ` · 缓存项 ${audioCache.size}`,
+    }),
+  );
+  entry.p.then(stopWatch, stopWatch);
   entry.p.then(
     (url) => {
       // Weighed once the payload exists: a promise is not what fills the heap.
@@ -701,9 +796,26 @@ export class OnlinePlayer {
     const a = this.el;
     return new Promise((resolve, reject) => {
       let settled = false;
+      // 0 = play() still pending, 1 = resolved, -1 = rejected. This one flag
+      // is what the diagnostics exist for: a sentence that never answers has to
+      // say whether the promise came back, because "the pipeline never started"
+      // and "it started and then went quiet" are different repairs.
+      let played = 0;
+      let playedAt = 0;
+      let lastT = 0;
+      let stopWatch: () => void = () => {};
+      const t0 = Date.now();
+      const events: string[] = [];
+      const onEvent = (e: Event) => {
+        if (events.length < 16) events.push(`${e.type}@${Date.now() - t0}`);
+      };
       const finish = (err?: Error) => {
         if (settled) return;
         settled = true;
+        stopWatch();
+        // The element is reused for the whole session, so a listener left
+        // behind here is one that fires for every later sentence.
+        for (const name of WATCHED_EVENTS) a.removeEventListener(name, onEvent);
         this.settle = null;
         a.onended = null;
         a.onerror = null;
@@ -713,9 +825,59 @@ export class OnlinePlayer {
       this.settle = () => finish();
       a.onended = () => finish();
       a.onerror = () => finish(new Error('audio'));
+      for (const name of WATCHED_EVENTS) a.addEventListener(name, onEvent);
       sink?.({ type: 'start', sid });
-      a.src = url;
-      a.play().catch((e) => finish(e instanceof Error ? e : new Error('play')));
+      try {
+        a.src = url;
+        const p = a.play();
+        p.then(
+          () => {
+            played = 1;
+            playedAt = Date.now() - t0;
+          },
+          () => {
+            played = -1;
+            playedAt = Date.now() - t0;
+          },
+        );
+        p.catch((e) => finish(e instanceof Error ? e : new Error('play')));
+        stopWatch = watchPending(
+          '播放未结束',
+          PLAY_WATCH_MS,
+          PLAY_SAMPLE_MS,
+          PLAY_SAMPLES_MAX,
+          (n) => {
+            const t = a.currentTime;
+            // Nothing moving is what "stuck" means: the promise is still
+            // pending, or the element is paused, errored, or not advancing.
+            // A long sentence that keeps advancing is only slow.
+            const stuck = played === 0 || a.paused || !!a.error || !(t > lastT);
+            lastT = t;
+            const state =
+              played === 0
+                ? 'play() 未 settle'
+                : played > 0
+                  ? `play() 已 resolve@${playedAt}ms`
+                  : `play() 已 reject@${playedAt}ms`;
+            const err = a.error ? ` · error=${a.error.code}` : '';
+            const dur = Number.isFinite(a.duration) ? `${a.duration.toFixed(2)}s` : '未知';
+            return {
+              stuck,
+              detail:
+                `句 ${sid} · 第 ${n} 次采样 · 已 ${Date.now() - t0}ms · ${state}` +
+                ` · paused=${a.paused} ended=${a.ended} · t=${t.toFixed(2)}/${dur}` +
+                ` · readyState=${a.readyState} networkState=${a.networkState}${err}` +
+                ` · src=${url.length}字 · 可见=${document.visibilityState}` +
+                ` · 事件[${events.join(',') || '无'}]`,
+            };
+          },
+        );
+      } catch (e) {
+        // A synchronous throw from play() rejects this promise exactly as it
+        // did before; routing it through finish() also takes the watchers with
+        // it, instead of leaving them sampling a sentence nobody is waiting on.
+        finish(e instanceof Error ? e : new Error('play'));
+      }
     });
   }
 
