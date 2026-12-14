@@ -530,11 +530,43 @@ async function main() {
   await page.waitForTimeout(250);
   const searchShown = await page.evaluate(() => {
     const input = document.querySelector('.lib-head .lib-search-input');
-    return !!input && input.getBoundingClientRect().width > 0;
+    return {
+      shown: !!input && input.getBoundingClientRect().width > 0,
+      // The caret has to be in the field the tap revealed: one tap is the whole
+      // point of the door, and a box that appears without the keyboard is a box
+      // the reader has to aim at again. The input is display:none until
+      // .search-open lands, so this also pins WHICH frame the focus is taken in
+      // — focus() on a hidden element does nothing at all, silently.
+      focused: document.activeElement === input,
+    };
   });
-  check('tapping the icon reveals the search field', searchShown, '');
+  check('tapping the icon reveals the search field', searchShown.shown, JSON.stringify(searchShown));
+  check('the revealed search field takes the caret', searchShown.focused, JSON.stringify(searchShown));
+
+  // A keyword typed into that field narrows the shelf; closing the field has to
+  // take the keyword with it. The input is the only surface that shows a filter,
+  // so a closed box that kept one would leave the shelf short of books with
+  // nothing on screen saying why — the count pill would contradict the list.
+  await page.locator('.lib-head .lib-search-input').fill('Shelf');
+  await page.waitForTimeout(350);
+  const typed = await page.evaluate(
+    () => document.querySelector('.lib-head .lib-search-input')?.value ?? null,
+  );
+  check('the search field accepts a keyword', typed === 'Shelf', `value=${typed}`);
   await page.locator('.lib-search-toggle').tap();
   await page.waitForTimeout(250);
+  const afterClose = await page.evaluate(() => {
+    const input = document.querySelector('.lib-head .lib-search-input');
+    return {
+      value: input?.value ?? null,
+      hidden: !input || input.getBoundingClientRect().width === 0,
+    };
+  });
+  check(
+    'closing the search drops the keyword',
+    afterClose.hidden && afterClose.value === '',
+    JSON.stringify(afterClose),
+  );
   check(
     'the phone does not offer a file-based dictionary import',
     !headUi.dictBtn,

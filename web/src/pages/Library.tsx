@@ -252,6 +252,21 @@ export default function Library() {
   // header icons, and per-book actions live in a bottom sheet opened by a
   // long-press on the cover.
   const [searchOpen, setSearchOpen] = useState(false);
+  // The phone's search field, so that opening it hands the caret over in the
+  // same breath. One tap is the whole point of this door: a box that appears
+  // without the keyboard is a box the reader has to aim at again.
+  //
+  // One frame later, because the input is `display:none` until `.search-open`
+  // lands (the phone media query), and focus() on a hidden element does nothing
+  // at all — silently. Same rule as the password field below, and as the
+  // reader's note preview: a frame is what the browser needs to make a box
+  // focusable, and no more than that.
+  const searchRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!searchOpen) return;
+    const id = requestAnimationFrame(() => searchRef.current?.focus());
+    return () => cancelAnimationFrame(id);
+  }, [searchOpen]);
   const [importOpen, setImportOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
   const [menuBook, setMenuBook] = useState<Book | null>(null);
@@ -1273,7 +1288,15 @@ export default function Library() {
         <button
           className="btn ghost lib-search-toggle"
           aria-label={searchOpen ? '收起搜索' : '搜索'}
-          onClick={() => setSearchOpen((v) => !v)}
+          // Closing takes the keyword with it. The input is the only surface
+          // that ever shows a filter, so a box that closed while keeping one
+          // would leave the shelf short of books with nothing on screen saying
+          // why — the count pill above would contradict the list below.
+          onClick={() => {
+            const next = !searchOpen;
+            setSearchOpen(next);
+            if (!next) setKeyword('');
+          }}
         >
           <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
             <circle cx="8.6" cy="8.6" r="5.9" fill="none" stroke="currentColor" strokeWidth="1.7" />
@@ -1321,6 +1344,7 @@ export default function Library() {
           </button>
         )}
         <input
+          ref={searchRef}
           className="input lib-search-input"
           placeholder="搜索书名或作者…"
           value={keyword}
