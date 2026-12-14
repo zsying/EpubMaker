@@ -3,6 +3,318 @@
 All notable changes to EpubMaker are recorded here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — 2026-12-14
+
+Listening finally survives the screen going dark. 0.4 put the session in the
+notification shade, but the state that mattered — the queue and its cursor —
+still lived in the page, and a frozen WebView owns nothing: the voice read on
+while the page stopped counting, a chapter change waited on a page that would
+never measure, and on the online voice one sentence cost a fresh DNS lookup,
+TCP connect, TLS handshake and WebSocket upgrade, so a minute in the dark was a
+minute of silence. The queue and the cursor now live in the bridge, the
+connection is leased per chapter, a turn that never answers is abandoned after
+2.5s and redialled, and the screen stays on while the voice reads (a switch
+turns that off for pocket listening). While listening, the page is output, not
+input: taps and holds do nothing, the swipe still turns.
+
+The reader stopped misplacing itself. Chapter names and 上一章/下一章 follow the
+nav's sections rather than the spine document — 邓小平时代 packs two chapters into
+one file, and the top bar was naming 第16章's page 第15章, then stepping from the
+end of 第15章 straight past a whole chapter. Repagination follows the text, not
+the page number: a phone mount measures three times (101 pages before the
+reading font lands, 119 after), and the old path consumed the restore in the
+first pass, then saved the reader's silent 20-page move. A fixed-layout book —
+whose every page is a picture — used to open blank.
+
+The shelf gained what the phone was actually missing: a choice of covers per
+row, a page budget counted in rows, a printed jacket for books without one, and
+search semantics that hold together (the count follows the list, the empty state
+names whichever filter emptied it, and closing the box no longer leaves a filter
+on screen with nothing showing it). Underneath, the ways data used to disappear
+without saying so are closed: import limits applied before anything is
+decompressed, one writer per transaction with a rollback on panic, and an export
+that checks the zip central directory instead of reporting a full disk as
+success. And the gates moved into the repo: 38 browser scripts behind one
+runner, plus CI on every push.
+
+### Added
+
+- **听书现在能离开亮着的屏幕** — the phone log for 2026-11-17 has a session that
+  started at 07:39, went silent at 07:59:52 and resumed the second the phone was
+  unlocked at 08:14:40: fourteen minutes and forty-eight seconds in which the
+  process wrote not one line. `logx` writes synchronously, so that is not a
+  failed fetch — the app was suspended, and the same book on USB wrote for
+  eighteen minutes straight. Keeping the *process* alive was never the missing
+  piece; what goes away is the page, and nothing inside a frozen page can bring
+  it back. `FLAG_KEEP_SCREEN_ON` is now held for as long as the voice plays and
+  released on pause, on 退出听书 and on leaving the reader. On by default, with a
+  switch under 设置 → 阅读 for pocket listening, where an hour of lit screen is pure
+  waste. Noise on the way: the wake lock was acquired with a ten-minute timeout
+  and only refreshed by `speak()`, which the online voice never calls — its lock
+  lapsed ten minutes in and the CPU was free to suspend. See ADR-68.
+- **在线音色：一条连接读一章，不是一句一次握手** — every sentence was a fresh
+  DNS lookup, TCP connect, TLS handshake and WebSocket upgrade, closed as soon as
+  its audio arrived: on a warm network that is the ~1.5s floor under every "edge
+  slow" line in the log, and with the screen off the four dials of the prefetch
+  window wake a sleeping radio four times over, stretching one fetch to 9–14s and
+  once failing outright with `lookup speech.platform.bing.com: no such host` —
+  which is the silence heard between sentences after a while in the dark. The
+  endpoint serves turn after turn on one open connection, so the dial is paid
+  once and the rest of the chapter rides on it: a lease pool of three idle
+  connections, retired when full or four minutes old because the handshake token
+  in the URL is bucketed per five minutes, and one caller per connection. See
+  ADR-66.
+- **一个等不到回音的回合，2.5 秒就换连接** — the 07:48 log has a chapter change
+  where four prefetches asked for audio at once just as the pool's connections
+  crossed the retirement line, so all four redialled together: two died in DNS
+  (13ms, 47ms — fast, harmless), the other two got a WebSocket, sent the request
+  and then nothing came back. One was reset after 8174ms; the other sat until the
+  sentence's whole budget ran out — 45033ms — and the listener heard a minute and
+  a half of silence. A socket the endpoint dropped while the radio slept looks
+  open from here, so noticing "nobody is answering" cost the budget. A turn now
+  has its own first-frame budget of 2.5s, cancelled by any frame at all, after
+  which the connection is discarded and redialled once. See ADR-67.
+- **听书时页面是输出，不是输入** — with 听书 on, a tap on the text opened the
+  dictionary card, a hold selected a word and raised its toolbar, and a tap on
+  blank paper raised the chrome, all of it on top of the sentence being read. Now
+  `routeTap` returns early whenever a session exists (only the tap-turn strip
+  survives, because that is a page turn and not a menu), `hitWord` reports no
+  hit — which is what actually stops the selection, since `selectWord()` adds its
+  own range and `user-select: none` cannot — and back closes listening before it
+  closes the book. The gate ships with a control group proving the same tap does
+  open a card once the session ends. See ADR-65.
+- **书架每行显示 自动 / 2 / 3 / 4** — 排序&视图 gained 每行显示 because a 170-book shelf
+  at two columns is 85 rows of scrolling for a reader looking for a cover he
+  recognises, and no amount of paging makes it shorter. Three decisions: 自动 is
+  not stored (picking it removes the key, so "never chosen" stays
+  distinguishable from "chose the default"), only the phone layout reads it (the
+  desktop grid is width-driven and a number picked at 360px would paint three
+  enormous covers at 1400px), and four columns gets its own type scale, because
+  at 76px a card carrying a two-line 13.5px title reads as four columns of
+  ellipses. At three and four columns the tag row keeps one chip and drops the
+  rest with the `+n` counter: `overflow: hidden` makes a flex item's minimum 0,
+  so the chips shrank together and every tag read 「英…」.
+- **没有封面的书，印一张不重样的外套** — the first pass drew a cloth binding and a
+  shelf of them read as one repeated object, which is the complaint it was meant
+  to answer. Every jacket now gets a hue, a tone and one large geometric form
+  that decides where the type goes; two of three are dark and one in three pale,
+  because a shelf of only dark covers loses the colour and one of only pale
+  covers loses the light. The form is drawn on its own layer confined to one band
+  and the type is clamped to three lines so it can never land on the accent, ink
+  is chosen per tone, and the gate measures the real contrast ratio against both
+  gradient stops on every generated palette (floor 4.5:1; worst of the twelve
+  sample titles 7.5:1). Four characters or fewer are set as a headline at 16cqw.
+- **目录默认折叠** — 三体 draws 3 parts / 30 chapters / 80 sections in one column, and
+  the row the reader wants is the one pushed off screen. The outline lands
+  folded and opens the single path to the chapter being read, so 目录 answers
+  "where am I" in four rows. A hand-folded group reopens only when the reader
+  navigates into it. The caret column was 22px — the width of the chevron, not
+  of a thumb — and a near miss opens another chapter, so it is 30px on a desktop
+  and 40px under touch-primary, with no vertical padding because `::after` there
+  would cover the rows above and below, which are chapters. See ADR-49.
+- **抽屉底部能直接切 目录 / 书签 / 划线** — the three are one panel with three
+  views, but on the phone going from one to the next meant closing it, finding
+  the chrome it had been covering and tapping again. The drawer now carries the
+  same icons at its foot, marked with the open view, and switching moves all
+  three flags in one event so the panel swaps in place instead of blinking shut.
+  Touch only: the desktop chrome already carries those three buttons.
+- **点两侧翻页，默认关** — a switch on the Aa sheet and on 设置 → 阅读; when on, the
+  left and right 18% of a page turn it on a tap, in paged mode only, ranking
+  above the word lookup because text lives inside the strip. Off by default, and
+  that came from the gate rather than from taste: with it on, `dictmiss` went red
+  because it picks a word near the left margin and the tap turned the page
+  instead of opening the card. See ADR-48.
+- **AI 可以留几套配置，一次点按切换** — `ai.json` held one provider, so a reader with
+  Ollama on the commute and an online API at the desk was re-typing address,
+  model and key to move between them, and the key is never drawn on the page.
+  The file is a list plus who is in force, the settings card is a list of rows,
+  and tapping a row switches with one call and no dialog. The first profile
+  saved becomes active; a second does not steal the role. A file in the old
+  shape is read as one profile and **not rewritten**, so downgrading cannot lose
+  the key. The answer cache now keys on the model too. See ADR-50.
+- **阅读器卡住时会留下时间线** — "翻页时某页突然卡住，页面不动，菜单也呼不出" arrives with
+  nothing behind it: a freeze is invisible precisely because nothing gets
+  written while it happens. The reader now writes anyway — a 15s heartbeat (page,
+  pages, mode, chapter, whether the peek layers are up), every progress save
+  with its reason (翻页 / 滚动 / 切到后台 / 离开页面) and offset, every 目录 / 上一章 /
+  下一章 jump with from and to, and any main-thread stall over 800ms stamped with
+  the reader state. `logx` gains `LevelTrace`, written to the file but kept out
+  of the 300-entry ring the 诊断日志 page scrolls, or four heartbeats a minute
+  would push out the failure it exists to explain.
+- **WebDAV 的批量条钉在底边，并报正在传的文件** — the import verbs sat in the page
+  flow above the listing, so picking a directory's worth of files and then
+  reaching 导入选中 meant scrolling back past everything just ticked, and "is it
+  working" was a spinner until the last file landed. The bar is now a fixed
+  strip that becomes the progress report (count, file name, a fill), which needs
+  the import to be a loop of single-file calls rather than one call for the list
+  — that also isolates failures: a file moved on the server is a line in the
+  report instead of the end of the batch.
+
+### Changed
+
+- **章节名和「上一章/下一章」跟 nav 小节走，不跟 spine 文档** — 邓小平时代 packs 第15章
+  and 第16章 into one file, so the top bar said 第15章 over 第16章's page, reopening
+  restored to the same page under the wrong name, and 下一章 from the 第15章 tail
+  opened 第17章 and skipped a whole chapter. Position identity stays
+  (chapter_id, character offset) — the shape of a CFI, which has no chapter
+  level — while names and steps come from a per-document section table measured
+  from the nav anchors, in character offsets, so font size and rotation cannot
+  move them. Documents the nav never names keep their own title and keep stepping
+  by document. See ADR-59.
+- **重排之后跟文字，不跟页码** — reopening 邓小平时代 landed on page 99 of 119 when
+  the reader had left it on 117, and the saved offset was never wrong. A phone
+  mount runs three measurement passes and the first one paginates into 101
+  columns instead of 123 (the reading font has not applied); the restore was
+  consumed there, and the 119-page pass then read "the offset of the page I am
+  on" out of the offset map *after* rebuilding it, so it answered with the new
+  page 98 and kept it as if the reader had chosen it — twenty pages early, and
+  the next flush saved that. `keepOffset` is captured before `buildOffsetMap()`,
+  and the map records the document it belongs to, because nothing clears it on a
+  chapter change. See ADR-60.
+- **听书的游标归桥，进度归「正在读的那一句」** — all four symptoms (a chapter
+  stopping when the screen went dark, a call ending the session, the
+  notification's buttons ignored exactly when they mattered, and a second
+  conflicting position written on a manual page turn) came from one place: the
+  page owned the reading state. The queue and its cursor now live in the bridge
+  with sentence ids of the form `cid:index`, the session queues the next chapter
+  ahead of the boundary, and the page asks the bridge where the voice is when it
+  comes back. Real session: 07:25:52 hidden on page 32 of 36, seven minutes of
+  silence, and leaving the reader recorded page 32 although the voice had read
+  to the end of the chapter. See ADR-64.
+- **从书里回到书架，回到原来那一格** — and it survives the re-sort that follows,
+  with the scroll position kept per shelf, sort, tag and keyword. The re-sort was
+  the hard half: a WebView zeroes an inner scroll offset when the container's
+  children are re-laid out (desktop Chromium does not), and `overflow-anchor:
+  none` is what keeps the restored offset from being re-anchored to nothing. See
+  ADR-63.
+- **AI 的上下文长度是配置，不是猜测** — a phone pointed at a local Ollama failed
+  with "context over limit"; the log said otherwise — an eleven second wait, then
+  `context deadline exceeded`, because the address was not recognised as local
+  and nothing sized the request to the window the model actually had. One
+  `budget.go` now owns the arithmetic (tokens over-counted on purpose, the answer
+  cap at most half the window), the timeout follows the base URL (120s local, 15s
+  remote), and a transcript that cannot fit is refused with an explanation
+  instead of a silent cut, with the empty conversation rolled back. See ADR-57.
+- **每个出站请求都从同一个地方拨号，并且都有 deadline** — WebDAV, OPDS and the online
+  dictionary had three copies of the same client setup and two missing timeouts;
+  body reads were unbounded. See ADR-42's boundary for what may go out at all.
+- **翻页灵敏度多一档「极灵敏」（8% 步幅）**，四档在窄屏改成竖排，标签不再折行。
+
+### Fixed
+
+- **三种「没报错，东西却没了」** — worse than a crash, because a crash tells you
+  where to look. (1) `db.Tx`: the pool holds one connection and BEGIN/COMMIT is
+  connection state, so a second caller's BEGIN landed inside the first
+  transaction — importing a book while an AI reply writes is enough — and a panic
+  in a callback left the transaction open on the only connection, so every later
+  write failed while the app still looked alive. Serialised, rolled back on the
+  panic path, and a stale transaction cleared before retrying BEGIN. (2)
+  `BuildEpub` dropped the error from writing the zip central directory, so a full
+  disk produced a truncated archive reported as a successful export. (3) Every
+  asset reader opened up front kept the book directory locked on Windows until
+  the process exited. See ADR-51.
+- **导入有了上限，而且上限在读之前生效** — `maxUploadSizeMb` was read by nobody and
+  `ReadEntry` was `io.ReadAll` over a zip entry, so an archive could declare
+  (and be trusted for) tens of gigabytes from a 1 MB file — on a phone that is a
+  dead app, not a slow import. `epub.MaxEntries` / `MaxEntryBytes` /
+  `MaxTotalBytes` are enforced on the declared sizes right after `zip.NewReader`,
+  before anything is decompressed; the upload size is applied via `os.Stat`
+  before `os.ReadFile`, so the heap never pays for the answer; a failed import
+  now removes `books/<id>/`; and a spine document that cannot be read fails the
+  whole import instead of silently leaving a blank chapter, while a broken image
+  is still skipped — an image is decoration, a chapter is the book. See ADR-53.
+- **固定版式的书不再是空白** — Hermione Granger opened to a few lines of English
+  stacked in the top-left, and the report read as "the cover is broken" because
+  the shelf drew its cover correctly. Three reasonable decisions erased the page
+  together: the book's CSS is never loaded (ADR-20), `RenderChapter` rewrites
+  every id to `data-anc`, so `#page003` could not match even if it were, and
+  everything inside `.reader-content` is pinned to `position: static`, which
+  collapsed the text overlay into a column of loose words. A page that is really
+  a picture is now rendered as one `<img>`, behind a check narrow enough to be
+  safe: first element is a ≥200px absolutely positioned page box, its id is given
+  a background url by a stylesheet the chapter itself links, and that file exists
+  in storage. See ADR-61.
+- **卡在中间的章节交接会自己结束** — a turn that committed to a page hiding behind
+  the peek page waited for a measurement a stalled chapter never delivered, so
+  the drag stayed pinned at its settled offset and every further drag was refused
+  by the same gate. A leash is armed when the chapter is asked for: no new page
+  measured within 2.5s drops the handoff and snaps back. See ADR-62.
+- **封面失败按书记住，不按 href** — cover hrefs are named after the role, not the
+  book: in a 61-book library that is 10 hrefs shared by 39 books, `cover.jpeg`
+  alone 14 of them. One WEBP cover (not decodable with the standard library) was
+  enough to record a failure under that name, and every other book with the same
+  href then shipped its full-size cover — the 866ms shelf this caching exists to
+  avoid — until the process restarted. Deleting and re-importing the broken book
+  did not clear it either. The key is now bookID + href.
+- **导出一次只开一个资源** — building an epub took every asset's reader up front
+  and closed them at the end: 400-odd open file handles on a chapter-heavy book
+  against Android's soft limit near 1024, one large book away from EMFILE with an
+  error that points nowhere. `BuildAsset.Content` became `Open`, so one resource
+  is opened, copied and closed before the next is touched, and an asset that will
+  not open is skipped with a warning instead of failing the export.
+- **编辑器保存章节会丢掉 `<body>` 标签** — `ReplaceBody` sliced at the start of the
+  opening tag instead of its end, so every save dropped `<body class="…">`; the
+  next read found no body element, treated the whole document as the body, and
+  the edit after that rewrapped the chapter with a fresh `<title>`. Nothing
+  caught it because the whole document layer had 0% coverage.
+- **书架上按返回键，退出的是选择模式，不是应用** — multi-select is screen state and
+  was not registered as a layer, and `__wailsBack()` only looked at
+  react-router's `idx`: on the root page `idx === 0`, so it answered "nothing
+  behind me" even with the overlay sentinel on top, and the host went straight to
+  the double-press exit. That hit every sheet on the shelf, not just selection.
+- **手机的搜索框拿到光标，并且收起时清空关键词** — the icon only toggled
+  `searchOpen`, and the field is `display: none` until `.search-open` lands, so
+  `focus()` has to wait a frame (a call on a hidden element is a silent no-op —
+  same pattern as the password field and the reader's note box). Closing used to
+  keep the keyword, and `load()` keeps reading it: the shelf stayed short of
+  books with nothing on screen saying why, and the count pill contradicted the
+  list.
+- **搜索与标签筛选的四条语义** — the count pill follows the list (a locked shelf
+  still reports its own size, because those books are what the password buys and
+  there is no list to count); a search that matches nothing says so instead of
+  「这个书架还是空的」; a tag chip survives its own filter emptying the shelf, since
+  it is that filter's only visible surface and only off switch; and the empty
+  state blames whichever filter actually emptied the list — a keyword that found
+  fourteen untagged books is not "没有匹配「Author B」的书". The gate could not see
+  any of this until it was taught: its `ListBooks` mock dropped the keyword
+  argument entirely and it had no `ListShelves` at all, so `currentShelf` stayed
+  null and the pill silently counted the already-filtered list. An assertion that
+  passes against the unfixed code is not an assertion.
+- **没有作者的书不再印「未知作者」** — the card printed 未知作者 whenever the field
+  was empty, and a file whose metadata literally says "Unknown" or "N/A" printed
+  that instead. Neither is information: the title and the jacket already fill the
+  card, and a row of it reads as a bug rather than as a book the file did not
+  name. The line is dropped whole and the progress badge no longer drifts left
+  with it.
+- **标题 pill 不再把标题行撑高 8px** — the pill carries 3px padding and 1px border
+  per side, and the layout paid for them: the shelf's header stood 8px taller
+  than 生词本's and AI's, so switching tabs moved the whole grid on the desktop.
+  Negative margins on an inline-level button do not shrink a line box, so
+  `.lib-title` became a flex column.
+- **OPDS 每次翻页都从顶部开始** — paging replaces the list but the viewport stayed
+  where it was, so tapping 下一页 at the bottom of page one left the reader 2271px
+  into page two, looking at rows nobody had seen. Back still keeps the place the
+  reader left.
+
+### Tooling
+
+- **38 条浏览器门禁搬进仓库，一条命令跑完** — the gates the docs told you to run
+  lived in `D:/tmp/epub-verify`: another machine's absolute paths, one copy, no
+  backup, and a reinstall would have taken every assertion with it. They are now
+  `web/e2e/*.cjs` with paths relative (`e2e-paths.cjs`), behind `npm run
+  test:e2e`, which starts `vite preview` if nothing is listening, prints a
+  per-gate table and stops the server; `-- mobile shelves` runs a subset.
+  Screenshots stay out of the repo. The device gates stay out by design — they
+  need a phone, adb and CDP. See ADR-54.
+- **CI 每推送检查「不需要眼睛」的那一半** — Go on windows-latest (because
+  `go build ./...` pulls in Wails and would need GTK/WebKitGTK headers on Linux):
+  build, vet, test, and `gofmt -l` must be empty. Web on ubuntu: `npm ci`, `tsc`,
+  prettier, and `node --check` on every gate script, since a gate that does not
+  parse is worse than no gate. See ADR-55.
+- New gates for this version: `tap-turn` 19, `toc-fold` 20, `shelf-cols` 20,
+  `shelf-paging` 14, `webdav-import` 26, `drawer-switch` 17, `listen-quiet` 11,
+  `shelf-back` 12. `mobile` stands at 206.
+
 ## [0.4.0] — 2026-11-01
 
 AI comes to the phone — three capabilities, each hanging off data the app
@@ -1202,7 +1514,8 @@ backend is Go — no Node service, no reverse proxy, no open ports.
 - `build`/`dev` pin `GOTOOLCHAIN` to the version in `app/go.mod`, working around
   wails v2.11 being unable to read Go 1.27 export data.
 
-[Unreleased]: https://github.com/zsying/EpubMaker/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/zsying/EpubMaker/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/zsying/EpubMaker/releases/tag/v0.5.0
 [0.4.0]: https://github.com/zsying/EpubMaker/releases/tag/v0.4.0
 [0.3.0]: https://github.com/zsying/EpubMaker/releases/tag/v0.3.0
 [0.2.0]: https://github.com/zsying/EpubMaker/releases/tag/v0.2.0
