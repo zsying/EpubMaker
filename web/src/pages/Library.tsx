@@ -376,6 +376,17 @@ export default function Library() {
     return arr;
   }, [books, sort, dir, activeTag]);
   const visibleBooks = touch ? sortedBooks.slice(0, visibleCount) : sortedBooks;
+  // What the list is showing, as opposed to what the shelf holds. The keyword is
+  // applied by the backend and the tag chip here, so both change what counts:
+  // the pill above the grid and the empty state inside it answer the same
+  // question, and a pill left on the shelf's full size over a filtered list
+  // contradicts the cards right below it.
+  const searchTerm = keyword.trim();
+  const filtering = searchTerm !== '' || activeTag !== null;
+  // A locked shelf has no list to count — its books are the thing the password
+  // buys — so it keeps its size while a keyword is being typed.
+  const shownCount =
+    filtering && !shelfLocked ? sortedBooks.length : (currentShelf?.bookCount ?? books.length);
   const totalRef = useRef(sortedBooks.length);
   totalRef.current = sortedBooks.length;
   // Whether the sentinel is currently mounted (cards remain). The observer
@@ -1244,7 +1255,7 @@ export default function Library() {
                 />
               </svg>
             )}
-            <span className="shelf-pill-count">{currentShelf?.bookCount ?? books.length} 本</span>
+            <span className="shelf-pill-count">{shownCount} 本</span>
             <svg
               className="shelf-pill-caret"
               width="12"
@@ -1467,14 +1478,37 @@ export default function Library() {
           </div>
         ) : loading ? (
           <div className="loading">加载中…</div>
-        ) : books.length === 0 ? (
+        ) : sortedBooks.length === 0 ? (
+          /* No cards to paint. Which sentence that deserves depends on why:
+             an empty shelf is a place to start, a filtered shelf that came back
+             with nothing is a query to change. Printing "这个书架还是空的" over a
+             search miss sends the reader off to import the books they already
+             have. The condition is on sortedBooks, not on the loaded books, so
+             a tag chip that hides every book gets the same treatment instead of
+             an empty grid.
+             No "清空筛选" button: on the phone the keyword lives behind the search
+             icon, and closing it already takes the keyword away; on the desktop
+             the field is on screen. */
           <div className="empty">
-            <p style={{ fontSize: 15, marginBottom: 6 }}>这个书架还是空的</p>
-            <p>
-              {shelves.length > 1
-                ? '导入 EPUB，或把别的书架上的书移动过来'
-                : '导入第一本 EPUB 开始整理吧'}
-            </p>
+            {filtering ? (
+              <>
+                <p style={{ fontSize: 15, marginBottom: 6 }}>
+                  {searchTerm ? `没有匹配「${searchTerm}」的书` : `标签「${activeTag}」下还没有书`}
+                </p>
+                <p>
+                  {activeTag ? '换个关键词，或清空标签筛选' : '换个关键词试试，书名和作者都能搜'}
+                </p>
+              </>
+            ) : (
+              <>
+                <p style={{ fontSize: 15, marginBottom: 6 }}>这个书架还是空的</p>
+                <p>
+                  {shelves.length > 1
+                    ? '导入 EPUB，或把别的书架上的书移动过来'
+                    : '导入第一本 EPUB 开始整理吧'}
+                </p>
+              </>
+            )}
           </div>
         ) : (
           <div className={`grid${cols ? ` cols-${cols}` : ''}`}>

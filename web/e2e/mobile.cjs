@@ -96,9 +96,24 @@ async function main() {
     });
     const backend = {
       Paths: async () => ({ appHome: '', configFile: '', dataDir: '', exportDir: '', logDir: '', dbFile: '' }),
+      // One shelf, and it reports the shelf's real size rather than letting
+      // currentShelf stay null. Without this the header pill silently falls back
+      // to books.length — the already-filtered list — so a gate could not tell
+      // whether the pill follows the search or merely echoes the grid it sits
+      // above. The real shelf reports its stored count, which is the number the
+      // reader used to see over a filtered list.
+      ListShelves: async () => [
+        { id: 'default', name: '书架', position: 0, bookCount: 30, hasLock: false, locked: false },
+      ],
       // 30 books so the paged shelf has something to paginate: the fixture book
       // first (default order), then 29 generated ones with distinct titles.
-      ListBooks: async () => {
+      //
+      // The keyword is applied here for the same reason the backend does it
+      // there: the shelf shows a *smaller* list, not a hidden one. A mock that
+      // ignored the argument made a filtered shelf indistinguishable from an
+      // unfiltered one, so the empty state and the count pill could both lie
+      // without a gate noticing.
+      ListBooks: async (kw) => {
         const rest = [];
         for (let i = 1; i <= 29; i++) {
           const n = String(i).padStart(2, '0');
@@ -114,8 +129,17 @@ async function main() {
         // whole shelf (the fixture shares one cover URL across the 30 books).
         // Delivered as thumbUrl because that is what the real list ships now —
         // the cards draw the small JPEG, never the full jacket.
-        return [fx.book, ...rest].map((b) =>
+        const all = [fx.book, ...rest].map((b) =>
           covers[b.id] ? { ...b, thumbUrl: covers[b.id] } : b,
+        );
+        // library.ListBooks runs `title LIKE %kw% OR author LIKE %kw%`; SQLite's
+        // LIKE folds ASCII case, so does this.
+        const q = (kw || '').trim().toLowerCase();
+        if (!q) return all;
+        return all.filter(
+          (b) =>
+            String(b.title || '').toLowerCase().includes(q) ||
+            String(b.author || '').toLowerCase().includes(q),
         );
       },
       GetBook: async () => fx.book,
@@ -553,18 +577,65 @@ async function main() {
     () => document.querySelector('.lib-head .lib-search-input')?.value ?? null,
   );
   check('the search field accepts a keyword', typed === 'Shelf', `value=${typed}`);
+
+  // The pill and the list are read together: one says how many books there
+  // are, the other shows them. A search that leaves the pill on the shelf's
+  // full size contradicts every card count below it. 29 of the 30 fixture
+  // books are titled "Shelf Volume NN"; the fixture book is not.
+  const narrowed = await page.evaluate(() => ({
+    pill: document.querySelector('.shelf-pill-count')?.textContent.trim() ?? null,
+    cards: document.querySelectorAll('.book-card').length,
+  }));
+  check(
+    'the count pill follows the keyword',
+    narrowed.pill === '29 本' && narrowed.cards > 0,
+    JSON.stringify(narrowed),
+  );
+
+  // A miss has to name the keyword. "这个书架还是空的 / 导入 EPUB…" over a
+  // search result reads as "the shelf lost its books" and sends the reader off
+  // to import them again.
+  await page.locator('.lib-head .lib-search-input').fill('zzz');
+  await page.waitForTimeout(500);
+  const missed = await page.evaluate(() => ({
+    empty: document.querySelector('.empty')?.textContent.trim() ?? null,
+    pill: document.querySelector('.shelf-pill-count')?.textContent.trim() ?? null,
+    cards: document.querySelectorAll('.book-card').length,
+  }));
+  check(
+    'a search miss names the keyword instead of an empty shelf',
+    !!missed.empty && missed.empty.includes('zzz') && !missed.empty.includes('这个书架还是空的'),
+    JSON.stringify(missed),
+  );
+  check(
+    'the count pill follows a search miss',
+    missed.pill === '0 本' && missed.cards === 0,
+    JSON.stringify(missed),
+  );
+  await page.screenshot({ path: `${SHOTS}/m0c-search-miss.png` });
+
   await page.locator('.lib-search-toggle').tap();
-  await page.waitForTimeout(250);
+  await page.waitForTimeout(500);
   const afterClose = await page.evaluate(() => {
     const input = document.querySelector('.lib-head .lib-search-input');
     return {
       value: input?.value ?? null,
       hidden: !input || input.getBoundingClientRect().width === 0,
+      pill: document.querySelector('.shelf-pill-count')?.textContent.trim() ?? null,
+      empty: document.querySelector('.empty')?.textContent.trim() ?? null,
+      cards: document.querySelectorAll('.book-card').length,
     };
   });
   check(
     'closing the search drops the keyword',
     afterClose.hidden && afterClose.value === '',
+    JSON.stringify(afterClose),
+  );
+  // …and the shelf comes back whole: the closed field must not leave the list
+  // short, either the cards or the number above them.
+  check(
+    'closing the search brings the whole shelf back',
+    afterClose.pill === '30 本' && afterClose.cards > 0 && afterClose.empty === null,
     JSON.stringify(afterClose),
   );
   check(
