@@ -269,8 +269,12 @@
   仍需手工同步：根 `package.json`、`web/package.json`、`package-lock.json`（顶层 + `packages[""]` +
   `packages.web`）、`app/internal/app/version.go` 的 `AppVersion`（裸 `go run` 用的兜底）。**新分支开工即升版本**。
   发版：日常开发在 `v<YYYYMMDD>_<目标版本>` 分支上，合并到 `main` 才发布（tag 打 `main` 的合并点）；
-  `gh release create <tag>` 的正文从 CHANGELOG 抽当前版本段落（**不要** `--notes-file CHANGELOG.md`），
-  发布前按 `git log <上个 tag>..HEAD` 补齐 Unreleased。
+  发布前按 `git log <上个 tag>..HEAD` 补齐 CHANGELOG 的当前版本段落。
+  `gh release create <tag>` 的正文 = **3–4 行摘要 + 全段**：摘要用四条 `-`，一条一句，只写读者能感觉到的
+  行为变化（不写 commit 号、文件路径、ADR 编号），下面是 `<details><summary>完整变更说明</summary>`
+  包住的 CHANGELOG 段落（先抽到临时文件，**不要** `--notes-file CHANGELOG.md`）。
+  摘要只活在 release 页，不进 CHANGELOG——CHANGELOG 在 tag 上要等于"发布了什么"，多一段摘要是同一件事
+  写两遍。
 - 新增依赖克制：标准库 + Wails + modernc.org/sqlite。不要为 XML/WebDAV/EPUB 引第三方库。
 - **git commit 信息用英文**，Conventional Commits（`feat:` / `fix:` / `refactor:` / `docs:`）。
   一个逻辑改动一个 commit，不要攒着一起提交。
