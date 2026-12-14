@@ -143,7 +143,15 @@ export default function MobileTabs() {
               if (t.to === '/') {
                 // The shelf is the root. Coming back to it means putting away
                 // whatever stands on top, however many levels that is.
+                //
+                // idx 0 is a document the router did not push: Android restore
+                // boots the WebView straight on the URL it last had, a deep
+                // link does the same. There is nothing to pop, and returning
+                // here made the tab a dead button on exactly those screens —
+                // 我的 / 生词本 / AI after a restore. Replace, so the shelf is
+                // still the only entry and one back leaves the app.
                 if (idx > 0) nav(-idx);
+                else nav('/', { replace: true });
                 return;
               }
               if (idx <= 1) {

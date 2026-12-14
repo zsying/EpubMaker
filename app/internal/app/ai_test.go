@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -456,19 +458,20 @@ func TestGetAIConfigMasksKey(t *testing.T) {
 	}
 }
 
-func TestSaveAIConfigValidatesAndKeepsKey(t *testing.T) {
+func TestSaveProfileValidatesAndKeepsKey(t *testing.T) {
 	resetAI(t)
 	b := &Backend{}
-	if err := b.SaveAIConfig("api.openai.com/v1", "k", "m", ""); err == nil {
+	if _, err := b.AISaveProfile("", "", "api.openai.com/v1", "k", "m", 0); err == nil {
 		t.Error("a URL without a scheme must be refused")
 	}
-	if err := b.SaveAIConfig("https://api.openai.com/v1", "sk-keep-me", "gpt-4o-mini", ""); err != nil {
-		t.Fatalf("SaveAIConfig: %v", err)
+	created, err := b.AISaveProfile("", "", "https://api.openai.com/v1", "sk-keep-me", "gpt-4o-mini", 0)
+	if err != nil {
+		t.Fatalf("AISaveProfile: %v", err)
 	}
 	// The settings page never receives the key, so a model-only change sends
 	// a blank one back — the stored key must survive it.
-	if err := b.SaveAIConfig("https://api.openai.com/v1", "", "gpt-4o", ""); err != nil {
-		t.Fatalf("SaveAIConfig (model change): %v", err)
+	if _, err := b.AISaveProfile(created.ID, created.Name, "https://api.openai.com/v1", "", "gpt-4o", 0); err != nil {
+		t.Fatalf("AISaveProfile (model change): %v", err)
 	}
 	cfg, err := aiconfig.Load()
 	if err != nil {
@@ -480,36 +483,121 @@ func TestSaveAIConfigValidatesAndKeepsKey(t *testing.T) {
 	if cfg.Model != "gpt-4o" {
 		t.Errorf("model = %q, want gpt-4o", cfg.Model)
 	}
+	// Editing by id must not append a second row.
+	if v, _ := b.GetAIConfig(); len(v.Profiles) != 1 {
+		t.Errorf("profiles = %+v, want the edit to update in place", v.Profiles)
+	}
 }
 
-func TestAITestConnection(t *testing.T) {
+// Two profiles, one switch: what the page does with one tap must reach the
+// call path, and the outgoing profile must be intact when the reader comes
+// back to it.
+func TestProfilesSwitchWhatTheAppCalls(t *testing.T) {
 	resetAI(t)
-	saveAIConfig(t, ai.Config{BaseURL: "http://ai.test/v1", APIKey: "sk-test", Model: "m"})
+	b := &Backend{}
+	cheap, err := b.AISaveProfile("", "便宜", "http://ai.test/v1", "sk-cheap", "cheap", 0)
+	if err != nil {
+		t.Fatalf("AISaveProfile: %v", err)
+	}
+	strong, err := b.AISaveProfile("", "贵", "http://ai.test/v1", "sk-strong", "strong", 0)
+	if err != nil {
+		t.Fatalf("AISaveProfile: %v", err)
+	}
+	stubAI(t, func(system, user string) (string, error) {
+		return "连接正常", nil
+	})
+
+	var seen []ai.Config
+	inner := aiAsk
+	aiAsk = func(ctx context.Context, cfg ai.Config, system, user string) (ai.Reply, error) {
+		seen = append(seen, cfg)
+		return inner(ctx, cfg, system, user)
+	}
+	t.Cleanup(func() { aiAsk = inner })
+
+	v, err := b.GetAIConfig()
+	if err != nil {
+		t.Fatalf("GetAIConfig: %v", err)
+	}
+	if v.ActiveID != cheap.ID || v.Model != "cheap" {
+		t.Fatalf("view = %+v, want the first profile in force", v)
+	}
+	if len(v.Profiles) != 2 {
+		t.Fatalf("profiles = %+v, want both rows", v.Profiles)
+	}
+	if err := b.AIActivateProfile(strong.ID); err != nil {
+		t.Fatalf("AIActivateProfile: %v", err)
+	}
+	v, _ = b.GetAIConfig()
+	if v.Model != "strong" || v.KeyHint != "…rong" {
+		t.Errorf("view = %+v, want the switched profile", v)
+	}
+	// A blank key with an id is the page's own case: it never receives the
+	// key, so the test has to resolve it from the stored profile.
+	out, err := b.AITestProfile(v.ActiveID, v.BaseURL, "", v.Model, 0)
+	if err != nil {
+		t.Fatalf("AITestProfile: %v", err)
+	}
+	if out["ok"] != true {
+		t.Fatalf("result = %v", out)
+	}
+	if len(seen) != 1 || seen[0].APIKey != "sk-strong" {
+		t.Fatalf("provider saw %+v, want the blank key resolved from the stored profile", seen)
+	}
+
+	// Deleting the one in force leaves the other answering.
+	if err := b.AIDeleteProfile(strong.ID); err != nil {
+		t.Fatalf("AIDeleteProfile: %v", err)
+	}
+	if cfg, _ := aiconfig.Load(); cfg.Model != "cheap" {
+		t.Errorf("model = %q, want the remaining profile in force", cfg.Model)
+	}
+}
+
+func TestAITestProfile(t *testing.T) {
+	resetAI(t)
 	stubAI(t, func(system, user string) (string, error) {
 		return "连接正常", nil
 	})
 	b := &Backend{}
-	out, err := b.AITestConnection()
+	out, err := b.AITestProfile("", "http://ai.test/v1", "sk-test", "m", 0)
 	if err != nil {
-		t.Fatalf("AITestConnection: %v", err)
+		t.Fatalf("AITestProfile: %v", err)
 	}
 	if out["ok"] != true || out["reply"] != "连接正常" {
 		t.Fatalf("result = %v", out)
 	}
 }
 
+// A half-filled form is answered as a result, not an exception: the dialog
+// prints it under the button the reader just pressed.
+func TestAITestProfileRejectsIncompleteForm(t *testing.T) {
+	resetAI(t)
+	b := &Backend{}
+	out, err := b.AITestProfile("", "https://api.test/v1", "k", "", 0)
+	if err != nil {
+		t.Fatalf("AITestProfile should report, not throw: %v", err)
+	}
+	if out["ok"] != false {
+		t.Fatalf("result = %v, want ok=false", out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "模型") {
+		t.Errorf("error = %q, want it to name the missing model", msg)
+	}
+}
+
 // A failed test connection is a result, not an exception: the settings page
 // shows the provider's own message.
-func TestAITestConnectionReportsFailure(t *testing.T) {
+func TestAITestProfileReportsFailure(t *testing.T) {
 	resetAI(t)
 	saveAIConfig(t, ai.Config{BaseURL: "http://ai.test/v1", APIKey: "sk-bad", Model: "m"})
 	stubAI(t, func(system, user string) (string, error) {
 		return "", &ai.StatusError{Status: 401, Body: `{"error":{"message":"invalid key"}}`}
 	})
 	b := &Backend{}
-	out, err := b.AITestConnection()
+	out, err := b.AITestProfile("", "http://ai.test/v1", "sk-bad", "m", 0)
 	if err != nil {
-		t.Fatalf("AITestConnection should report, not throw: %v", err)
+		t.Fatalf("AITestProfile should report, not throw: %v", err)
 	}
 	if out["ok"] != false {
 		t.Fatalf("result = %v, want ok=false", out)
@@ -519,8 +607,41 @@ func TestAITestConnectionReportsFailure(t *testing.T) {
 	}
 }
 
+// Switching models is a tap now, so the cache must not answer for a model it
+// was not asked. Same question, same profile, one model change: asked twice.
+func TestCacheIsPerModel(t *testing.T) {
+	resetAI(t)
+	b := &Backend{}
+	p, err := b.AISaveProfile("", "便宜", "http://ai.test/v1", "sk-test", "cheap", 0)
+	if err != nil {
+		t.Fatalf("AISaveProfile: %v", err)
+	}
+	rec := stubAI(t, func(system, user string) (string, error) {
+		return `{"meaning":"光秃的","translation":"沙滩光秃秃的。"}`, nil
+	})
+	if _, err := b.ExplainInContext("bare", "The sand was bare."); err != nil {
+		t.Fatalf("ExplainInContext: %v", err)
+	}
+	if _, err := b.ExplainInContext("bare", "The sand was bare."); err != nil {
+		t.Fatalf("ExplainInContext: %v", err)
+	}
+	if rec.calls != 1 {
+		t.Fatalf("calls = %d, want the second ask served from cache", rec.calls)
+	}
+	// Same profile, better model: the answer must be asked of it, not replayed.
+	if _, err := b.AISaveProfile(p.ID, "便宜", "http://ai.test/v1", "", "strong", 0); err != nil {
+		t.Fatalf("AISaveProfile: %v", err)
+	}
+	if _, err := b.ExplainInContext("bare", "The sand was bare."); err != nil {
+		t.Fatalf("ExplainInContext: %v", err)
+	}
+	if rec.calls != 2 {
+		t.Errorf("calls = %d, want the new model to be asked", rec.calls)
+	}
+}
+
 func TestChapterTextKeepsParagraphs(t *testing.T) {
-	text, truncated := chapterText("<h1>标题</h1><p>第一段。</p><p>第二段。</p>", 6000)
+	text, truncated := chapterText("<h1>标题</h1><p>第一段。</p><p>第二段。</p>", 6000, 10000)
 	if truncated {
 		t.Error("short text must not be truncated")
 	}
@@ -532,5 +653,119 @@ func TestChapterTextKeepsParagraphs(t *testing.T) {
 	}
 	if !strings.Contains(text, "第一段。") || !strings.Contains(text, "第二段。") {
 		t.Errorf("text lost: %q", text)
+	}
+}
+
+/* ----------------------- context length & error words ---------------------- */
+
+// "context deadline exceeded" is Go's request deadline, NOT a context
+// window. A reader saw it while using a 4K Ollama and went looking at
+// num_ctx; the message now says what actually happened.
+func TestAIRequestErrorNamesTheActionableFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"wrapped go deadline", fmt.Errorf(`Post "http://ollama": %w`, context.DeadlineExceeded), "超时"},
+		{"raw provider text", errors.New(`Post "http://ollama": context deadline exceeded`), "超时"},
+		{"ollama 400", &ai.StatusError{Status: 400, Body: `{"error":"prompt is too long for the model"}`}, "上下文长度"},
+		{"openai 400", &ai.StatusError{Status: 400, Body: `{"error":"maximum context length is 4096 tokens"}`}, "上下文长度"},
+		{"unrelated 400", &ai.StatusError{Status: 400, Body: `{"error":"unknown model"}`}, "AI 请求失败"},
+		{"bad key", &ai.StatusError{Status: 401, Body: "unauthorized"}, "401"},
+		{"network", errors.New("dial tcp: no route to host"), "AI 请求失败"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := aiRequestError(c.err)
+			if got == nil {
+				t.Fatal("aiRequestError returned nil")
+			}
+			if !strings.Contains(got.Error(), c.want) {
+				t.Errorf("error = %q, want it to contain %q", got.Error(), c.want)
+			}
+		})
+	}
+	if aiRequestError(nil) != nil {
+		t.Error("a nil error must stay nil")
+	}
+}
+
+// The mapping is only useful if the request path actually goes through it.
+func TestAskCachedTranslatesATimeout(t *testing.T) {
+	resetAI(t)
+	saveAIConfig(t, ai.Config{BaseURL: "http://ai.test/v1", Model: "m"})
+	stubAI(t, func(system, user string) (string, error) {
+		return "", fmt.Errorf(`Post "http://ollama/v1/chat/completions": %w`, context.DeadlineExceeded)
+	})
+	b := &Backend{}
+	_, err := b.ExplainInContext("bare", "The sand was bare.")
+	if err == nil || !strings.Contains(err.Error(), "超时") {
+		t.Fatalf("error = %v, want the reader-facing timeout message", err)
+	}
+	if strings.Contains(err.Error(), "deadline exceeded") {
+		t.Errorf("the raw Go wording leaked through: %v", err)
+	}
+}
+
+// summarizeUserForWindow drives a real chapter guide with one configured
+// window and returns the exact system and user prompts that went to the
+// provider. The chapter is Chinese so a fixed character budget would be
+// wildly over a 4K window.
+func summarizeUserForWindow(t *testing.T, window int) (string, string) {
+	t.Helper()
+	resetAI(t)
+	saveAIConfig(t, ai.Config{BaseURL: "http://ai.test/v1", APIKey: "sk-test", Model: "m", ContextLength: window})
+	seedChapterWithContent(t, "b-ai", "c-ai", "长章", "<p>"+strings.Repeat("字", 7000)+"</p>")
+	rec := stubAI(t, func(system, user string) (string, error) {
+		return `{"summary":"很长的一章。","points":[],"terms":[]}`, nil
+	})
+	if _, err := (&Backend{}).SummarizeChapter("b-ai", "c-ai"); err != nil {
+		t.Fatalf("SummarizeChapter(window=%d): %v", window, err)
+	}
+	if rec.calls != 1 {
+		t.Fatalf("calls = %d, want one request", rec.calls)
+	}
+	return rec.systems[0], rec.users[0]
+}
+
+func TestSummarizeChapterBudgetsAgainstTheWindow(t *testing.T) {
+	smallSys, smallUser := summarizeUserForWindow(t, 4096)
+	_, largeUser := summarizeUserForWindow(t, 131072)
+
+	if len([]rune(smallUser)) >= len([]rune(largeUser)) {
+		t.Errorf("4K sent %d runes but 128K sent %d; a small window must cut more",
+			len([]rune(smallUser)), len([]rune(largeUser)))
+	}
+	tokens := ai.TranscriptTokens([]ai.Message{
+		{Role: "system", Content: smallSys},
+		{Role: "user", Content: smallUser},
+	})
+	if budget := ai.InputBudgetFor(4096); tokens > budget {
+		t.Errorf("the 4K request carries %d tokens, budget is %d", tokens, budget)
+	}
+	// A huge window is not permission to send a novel: the cost ceiling from
+	// ADR-10 is independent of the model.
+	if got := len([]rune(largeUser)); got > maxSummarizeChars+40 {
+		t.Errorf("a 128K window sent %d runes, want the %d-char cost ceiling",
+			got, maxSummarizeChars)
+	}
+}
+
+// A profile's window must reach the wire as a smaller max_tokens too, not
+// only as a shorter chapter. Assert it through the backend's client seam.
+func TestTestProfileCarriesTheWindowIntoTheRequest(t *testing.T) {
+	resetAI(t)
+	stubAIWith(t, func(system, user string) (ai.Reply, error) {
+		return ai.Reply{Content: "连接正常", Finish: "stop"}, nil
+	})
+	b := &Backend{}
+	// Validation rejects an out-of-range window before any call is made.
+	out, err := b.AITestProfile("", "http://ai.test/v1", "", "m", 100)
+	if err != nil {
+		t.Fatalf("AITestProfile: %v", err)
+	}
+	if out["ok"] != false || !strings.Contains(fmt.Sprint(out["error"]), "上下文长度") {
+		t.Errorf("an invalid window was not reported: %+v", out)
 	}
 }

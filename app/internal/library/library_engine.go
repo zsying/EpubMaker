@@ -48,6 +48,12 @@ func RenderChapter(bookID, chapterID string) (*ChapterRender, error) {
 		raw = ""
 	}
 	body := html.ExtractBody(raw)
+	// A pre-paginated page is a picture with a text overlay on top of it, and
+	// only the overlay survives this reader; draw the picture instead. See
+	// fixedpage.go.
+	if img, ok := fixedPageHTML(bookID, ch.Href, raw, body); ok {
+		return &ChapterRender{Title: ch.Title, HTML: img}, nil
+	}
 	out := html.RewriteResourceUrls(body, ch.Href, func(target string) string {
 		if !storage.ContentExists(bookID, target) {
 			return ""
@@ -62,6 +68,10 @@ func RenderChapter(bookID, chapterID string) (*ChapterRender, error) {
 	// this, every TOC entry that points inside a document (rather than at its
 	// first page) lands on the top of that document.
 	out = html.IdsToAnchors(out)
+	// Links become destinations the reader resolves itself, not data URLs. The
+	// purifier strips data: from <a>, so inlining them left every footnote and
+	// cross-chapter link dead; see html.DocLinksToData.
+	out = html.DocLinksToData(out, ch.Href)
 	return &ChapterRender{Title: ch.Title, HTML: out}, nil
 }
 
@@ -72,6 +82,9 @@ func RenderChapter(bookID, chapterID string) (*ChapterRender, error) {
 func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	// Where the book lands is decided once, before anything is written.
 	shelf := resolveImportShelf(shelfID)
+	if err := checkImportSize(filePath); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, err
@@ -95,16 +108,51 @@ func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	bookID := uid()
 	ts := nowIso()
 
+	// Everything written from here on is provisional: the row that makes it a
+	// book comes last, so a failed import has to take the directory with it.
+	// Left behind it is an orphan nothing ever collects — ListTrash shows those
+	// as a book whose record was deleted, and the files stay forever.
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(storage.BookDir(bookID))
+		}
+	}()
+
+	// A chapter document is the book; an image is decoration. So an unreadable
+	// resource is still skipped (one broken picture is not a reason to refuse
+	// the book), while an unreadable chapter aborts the whole import — storing
+	// it would produce a book with a blank chapter in the middle, which reads
+	// exactly like a bug in the reader.
+	spineDoc := make(map[string]bool, len(parsed.Spine))
+	for _, item := range parsed.Spine {
+		spineDoc[item.Href] = true
+	}
 	sizes := map[string]int64{}
 	for href, entry := range parsed.Entries {
 		buf, e := epub.ReadEntry(entry)
 		if e != nil {
+			if errors.Is(e, epub.ErrArchiveTooBig) || spineDoc[href] {
+				return nil, e
+			}
 			continue
 		}
 		if e := storage.WriteContent(bookID, href, buf); e != nil {
+			if spineDoc[href] {
+				return nil, fmt.Errorf("写入 %s 失败：%w", href, e)
+			}
 			continue
 		}
 		sizes[href] = int64(len(buf))
+	}
+	// A spine entry the archive cannot produce is a chapter that renders empty,
+	// which the reader has no way to tell from a bug in itself. The manifest may
+	// name files the zip never carried; that is a broken book, not a skipped
+	// picture, so the import fails instead of storing it half-alive.
+	for _, item := range parsed.Spine {
+		if _, ok := sizes[item.Href]; !ok {
+			return nil, fmt.Errorf("章节文件缺失或无法解压：%s", item.Href)
+		}
 	}
 	// Parsed entries are no longer needed; drop the handle map to free memory.
 	parsed.Entries = nil
@@ -189,6 +237,9 @@ func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	}); err != nil {
 		return nil, err
 	}
+	// The row exists now, so the directory is the book's home rather than a
+	// half-finished import: from here on it must survive a later failure.
+	committed = true
 
 	// Build the shelf preview now, while the import is still what the reader is
 	// waiting on: done later, the first visit to the shelf would pay for it.
@@ -197,6 +248,25 @@ func ImportEpub(filePath, originalName, shelfID string) (*BookDTO, error) {
 	}
 
 	return GetBook(bookID)
+}
+
+// checkImportSize applies maxUploadSizeMb before the file is read into memory.
+// Statting first is the whole point: reading a 4 GB file and then complaining
+// about its size means the heap paid for the answer.
+func checkImportSize(path string) error {
+	limit := int64(config.Get().MaxUploadSizeMb) << 20
+	if limit <= 0 {
+		return nil
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Size() > limit {
+		return fmt.Errorf("文件 %.1f MB 超过导入上限 %d MB（config.json 的 maxUploadSizeMb）",
+			float64(fi.Size())/(1<<20), limit>>20)
+	}
+	return nil
 }
 
 func insertBookStmt(d *sql.DB, id, title, author, language, publisher, description, identifier string, cover sql.NullString, sourceName, ts, tocJSON, fileHash, shelfID string) error {
@@ -349,18 +419,22 @@ func BuildExportInput(bookID string) (epub.BuildInput, string, error) {
 		if e != nil {
 			continue
 		}
-		f, e := os.Open(p)
-		if e != nil {
-			continue
-		}
-		bAssets = append(bAssets, epub.BuildAsset{Href: a.Href, MediaType: a.MediaType, Content: f})
+		// The file is opened when the builder reaches it, not here: a book with
+		// hundreds of images would otherwise hold every handle at once.
+		bAssets = append(bAssets, epub.BuildAsset{
+			Href:      a.Href,
+			MediaType: a.MediaType,
+			Open:      func() (io.ReadCloser, error) { return os.Open(p) },
+		})
 		seen[a.Href] = true
 	}
 	if coverHref != "" && !seen[coverHref] && storage.ContentExists(bookID, coverHref) {
 		if p, e := storage.ContentPath(bookID, coverHref); e == nil {
-			if f, e := os.Open(p); e == nil {
-				bAssets = append(bAssets, epub.BuildAsset{Href: coverHref, MediaType: mime.GuessMediaType(coverHref), Content: f})
-			}
+			bAssets = append(bAssets, epub.BuildAsset{
+				Href:      coverHref,
+				MediaType: mime.GuessMediaType(coverHref),
+				Open:      func() (io.ReadCloser, error) { return os.Open(p) },
+			})
 		}
 	}
 
@@ -403,6 +477,36 @@ func ExportBookFileName(bookID string) (string, error) {
 		return "", errors.New("书籍不存在")
 	}
 	return storage.SanitizeFileName(row.Title) + ".epub", nil
+}
+
+// ExportBookToFile builds the book's EPUB at dst.
+//
+// The build streams into a sibling temp file and is renamed into place at the
+// end, so a full disk or a failure halfway through never leaves a truncated
+// .epub where the reader expects a book — the same failure BuildEpub's zip
+// close now reports instead of swallowing. Renaming over an existing file works
+// on Windows because os.Rename uses MOVEFILE_REPLACE_EXISTING.
+func ExportBookToFile(bookID, dst string) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, ".export-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	_, buildErr := ExportBook(bookID, tmp)
+	closeErr := tmp.Close()
+	if buildErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		if buildErr != nil {
+			return buildErr
+		}
+		return closeErr
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 /* ----------------------------- cover ----------------------------- */

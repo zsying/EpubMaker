@@ -1,5 +1,5 @@
 import {
-  Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -23,9 +23,9 @@ import {
   SummaryResult,
   TocEntry,
 } from '../api';
-import { Caret } from '../Caret';
+import { readerLog, readerTrace, shortId } from '../readerLog';
 import { toast, toastError } from '../toast';
-import { Anchor, EDGE_GAP, placeOverlay } from '../overlay';
+import { EDGE_GAP } from '../overlay';
 import { wordAt, isCJK, stripInvisible } from '../wordHit';
 import {
   anchorOffset,
@@ -38,26 +38,7 @@ import {
   textNodeAt,
 } from '../sentence';
 import { speakWord } from '../speech';
-import {
-  chapterSpans,
-  nativeTts,
-  OnlinePlayer,
-  prepareTts,
-  publishNowPlaying,
-  setListenCommandHandler,
-  setOnlineFetcher,
-  setTtsLogger,
-  setTtsSink,
-  spanIndexAt,
-  ttsAvailability,
-  webSpeak,
-  webStop,
-  type ListenCommand,
-  type NowPlaying,
-  type Span,
-  type TtsEngine,
-  type TtsEvent,
-} from '../readAloud';
+import { chapterSpans, publishNowPlaying, type NowPlaying, type Span } from '../readAloud';
 import ListenBar from '../components/ListenBar';
 import {
   MODE_KEY,
@@ -65,18 +46,44 @@ import {
   FONT_OVERRIDE_KEY,
   TURN_SENSITIVITY_KEY,
   TURN_SENSITIVITY_LEVELS,
+  TAP_TURN_KEY,
+  TAP_TURN_PCT,
   APP_THEMES,
   appTheme,
   applyAppTheme,
   fontOverrideEnabled,
+  tapTurnEnabled,
   turnSensitivity,
   turnThresholds,
-  turnLevelFactor,
   type AppTheme,
   type ReadMode,
   type TurnSensitivity,
 } from '../readingPrefs';
-import { isTouchPrimary } from '../device';
+import { isTouchPrimary, prefersReducedMotion, readViewport } from '../device';
+import { usePageTurns, type TurnDrag } from '../usePageTurns';
+import { useListenSession, INACTIVE_NOW_PLAYING } from '../useListenSession';
+import ListenSettings from '../components/ListenSettings';
+import { useAnchoredOverlay, overlayStyle } from '../useAnchoredOverlay';
+import {
+  applyHighlights,
+  fragmentAt,
+  selectionEndRects,
+  snapRect,
+  wordRangeAt,
+} from '../textOffset';
+import {
+  anchorElement,
+  anchorIdOf,
+  countTocEntries,
+  docKey,
+  findTocPath,
+  initialTocFold,
+  hrefsInDoc,
+  readTocView,
+  TOC_VIEW_KEY,
+  type TocView,
+} from '../tocNav';
+import { TocList, TocLocate, TocSeg } from '../components/Toc';
 import { closeForNavigation, navigationDepth, useBackClose } from '../backNav';
 import FontPicker, { CUSTOM_FONT_FAMILY } from '../components/FontPicker';
 import AIPanel from '../components/AIPanel';
@@ -87,6 +94,21 @@ import { lastTextPage } from '../columns';
 const FONT_KEY = 'epubmaker.fontSize';
 const TOC_DOCK_KEY = 'epubmaker.tocDocked';
 
+// One nav entry that points *inside* a document: what the reader calls the
+// section, and the character offset the page has to reach before it may claim
+// that name.
+type SectionRow = { href: string; title: string; offset: number };
+type SectionTable = { doc: string; html: string; rows: SectionRow[] };
+const NO_SECTIONS: SectionTable = { doc: '', html: '', rows: [] };
+const EMPTY_ROWS: SectionRow[] = [];
+
+// Where scroll mode parks its position, per book. Since progress moved to the
+// backend (`PageIntent` 'restore' re-derives the page from a source offset) no
+// one reads this key back — the write in the chapter effect is now the only
+// half of the round trip. Left alone here rather than deleted: this change only
+// moves code.
+const posKey = (id: string) => `epubmaker.pos.${id}`;
+
 // Width of the docked TOC sidebar (kept in sync with --toc-dock-w in styles.css
 // and the .toc sidebar width in scroll mode for visual consistency).
 const TOC_DOCK_W = 268;
@@ -94,434 +116,6 @@ const TOC_DOCK_W = 268;
 // Height of the top/bottom band that reveals (or, on touch, toggles) the reader
 // chrome. Same band for hover and tap so the affordance is in one place.
 const CHROME_EDGE = 64;
-
-/* -------------------------------- 听书 --------------------------------
-   A listening session reads the chapter sentence by sentence and keeps a
-   window of sentences queued in the engine, so the next one starts without a
-   gap and a screen that goes dark does not stop the voice. The reader owns the
-   queue position; the engine only reports "this one started / finished".
-   Every sentence is a span with chapter-text offsets, which is what lets the
-   page turn to it and the band follow it. */
-
-/** How many sentences may be queued ahead of the one being spoken. Four is
- * roughly 15-25 seconds of speech: enough to cover a slow network fetch of the
- * online voice, short enough that skipping forward feels immediate. */
-const LISTEN_WINDOW = 4;
-
-const LISTEN_RATE_KEY = 'epubmaker.listen.rate';
-const LISTEN_ENGINE_KEY = 'epubmaker.listen.engine';
-const LISTEN_VOICE_KEY = 'epubmaker.listen.voice';
-
-/** The rates the bar cycles through. 0.75 for a hard passage, 2 for skimming. */
-const LISTEN_RATES = [0.75, 1, 1.25, 1.5, 2];
-
-/** What the phone's media widget is told when there is no session. Sending it
- * is how the notification is taken down; the host does not guess. */
-const INACTIVE_NOW_PLAYING: NowPlaying = {
-  active: false,
-  playing: false,
-  title: '',
-  artist: '',
-  canPrev: false,
-  canNext: false,
-};
-
-/** 听书 goes into the on-device log under its own category, so a week of real
- * listening is a record the reader can scroll back through — the numbers a
- * tuning decision needs (how slow a fetch was, how long the silence between
- * sentences) are not guessable after the fact. Fire and forget: a log write
- * must never be a reason for the reading to stutter or fail. */
-function ttsLog(level: 'debug' | 'info' | 'warn', msg: string, detail = '') {
-  void api.logClient(level, 'tts', msg, detail).catch(() => {});
-}
-
-type ListenState = {
-  playing: boolean;
-  /** Sentence being spoken right now. */
-  index: number;
-  engine: TtsEngine;
-  rate: number;
-  voice: string;
-};
-
-type MarkBox = { left: number; top: number; width: number; height: number };
-
-/** Which list the TOC panel is showing: the book's own outline, or the spine. */
-type TocView = 'nav' | 'file';
-const TOC_VIEW_KEY = 'epubmaker.tocView';
-
-/** Below this the scroll-mode aside is hidden (it becomes the drawer), so no
- *  outline is on screen to highlight. Matches the CSS breakpoint. */
-const NARROW_QUERY = '(max-width: 980px)';
-
-function readTocView(): TocView | null {
-  try {
-    const v = localStorage.getItem(TOC_VIEW_KEY);
-    return v === 'nav' || v === 'file' ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-/** True while a field is focused — the case where a soft keyboard is (or is
- * about to be) covering part of the screen. */
-function isEditableFocused(): boolean {
-  const a = typeof document !== 'undefined' ? document.activeElement : null;
-  if (!a) return false;
-  const tag = a.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || (a as HTMLElement).isContentEditable === true;
-}
-
-/** The area the user can actually see, as opposed to the layout viewport.
- *
- * With a soft keyboard up these two disagree: `window.innerHeight` keeps
- * reporting the full window while the keyboard covers the bottom third. Every
- * placement decision here — page geometry, word card, selection toolbar — has
- * to be made against the visible area, or the overlay lands under the keyboard
- * and the last lines of the page are hidden behind it. `scale !== 1` means the
- * user has pinch-zoomed, where visualViewport reports the zoomed-in slice; the
- * layout width is still the right basis for laying out text, so it is ignored.
- */
-function readViewport(): { w: number; h: number; keyboard: boolean } {
-  const w = window.innerWidth;
-  const vv = window.visualViewport;
-  const h = vv && vv.scale === 1 ? Math.round(vv.height) : window.innerHeight;
-  return { w, h, keyboard: isEditableFocused() };
-}
-
-// Strip any #fragment from a TOC href so a child-section entry
-// (doc.xhtml#section) resolves to its parent chapter document (doc.xhtml).
-function docKey(href: string): string {
-  const i = href.indexOf('#');
-  return i >= 0 ? href.slice(0, i) : href;
-}
-
-// ---- the two views of one book, never mixed -------------------------------
-//
-//  * 目录 (nav) — the book's own outline, EPUB3 nav or NCX, exactly as written.
-//    It is the only thing that knows what the sections are *called*. It may
-//    name several sections inside one document, and it may leave documents out
-//    (a cover, a continuation page a converter split off) because its author
-//    never thought of them as chapters.
-//  * 文件 (files) — the spine, one row per document. It knows every document
-//    and nothing about what they are called.
-//
-// The reader used to weave the two together (ADR-31) so one list reached every
-// document, and against 邓小平时代 that produced rows the book never had: its
-// last document, whose only title is the English book title, appeared after
-// 注 释 as a second title page, and the two sections that share one document
-// lit up together — a chapter that looked duplicated. A faithful list of 33
-// sections that is a little short of 18 documents is easier to understand than
-// 35 rows where two were invented, and the switch is right there.
-
-/** Every nav href that points into `doc`, in outline order. */
-function hrefsInDoc(entries: TocEntry[], doc: string): string[] {
-  const out: string[] = [];
-  const walk = (es: TocEntry[]) => {
-    for (const e of es) {
-      if (e.href && docKey(e.href) === doc) out.push(e.href);
-      if (e.children?.length) walk(e.children);
-    }
-  };
-  walk(entries);
-  return out;
-}
-
-/** Rows a nav actually draws (group nodes without an href are not rows). */
-function countTocEntries(entries: TocEntry[]): number {
-  let n = 0;
-  const walk = (es: TocEntry[]) => {
-    for (const e of es) {
-      if (e.href) n += 1;
-      if (e.children?.length) walk(e.children);
-    }
-  };
-  walk(entries);
-  return n;
-}
-
-/** The `#fragment` a nav entry points at, percent-decoded ('' if it has none). */
-function anchorIdOf(href: string): string {
-  const i = href.indexOf('#');
-  if (i < 0) return '';
-  const raw = href.slice(i + 1);
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    // A malformed escape is still a usable id in most books.
-    return raw;
-  }
-}
-
-/** The rendered element an anchor was rewritten onto (id → data-anc, because
- *  DOMPurify may not keep `id`), or null when the book has no such anchor — a
- *  section that points at its document's top, or one the sanitizer dropped. */
-function anchorElement(root: Element, id: string): Element | null {
-  if (!id) return null;
-  try {
-    return root.querySelector(`[data-anc="${CSS.escape(id)}"]`);
-  } catch {
-    return null;
-  }
-}
-
-// Return the node-path keys (matching TocNode's key encoding) from the root down
-// to the entry whose document href matches `doc`. Used by "locate current chapter"
-// to expand every ancestor group.
-function findTocPath(es: TocEntry[], doc: string, base = ''): string[] {
-  for (let i = 0; i < es.length; i++) {
-    const e = es[i];
-    const key = base === '' ? `/${i}` : `${base}/${i}`;
-    if (e.href && docKey(e.href) === doc) return [key];
-    if (e.children && e.children.length) {
-      const sub = findTocPath(e.children, doc, key);
-      if (sub.length) return [key, ...sub];
-    }
-  }
-  return [];
-}
-
-// Recursive hierarchical TOC renderer. Collapse state is controlled by the parent
-// via `collapsed` (a Set of node-path keys) so a "locate current chapter" action
-// can expand ancestors. Indentation comes from the row wrapper. The active node is
-// highlighted and clicking a node opens the matching chapter. Group nodes without
-// an href are not clickable to open, but their caret still collapses their subtree.
-function TocTree({
-  entries,
-  depth = 0,
-  itemClass,
-  activeSet,
-  resolve,
-  onPick,
-  collapsed,
-  onToggle,
-  pathBase = '',
-}: {
-  entries: TocEntry[];
-  depth?: number;
-  itemClass: string;
-  activeSet: Set<string>;
-  resolve: (href: string) => string | undefined;
-  onPick: (cid: string, href?: string) => void;
-  collapsed: Set<string>;
-  onToggle: (key: string) => void;
-  pathBase?: string;
-}) {
-  return (
-    <>
-      {entries.map((e, i) => {
-        const key = pathBase === '' ? `/${i}` : `${pathBase}/${i}`;
-        return (
-          <TocNode
-            key={key}
-            entry={e}
-            nodeKey={key}
-            depth={depth}
-            itemClass={itemClass}
-            activeSet={activeSet}
-            resolve={resolve}
-            onPick={onPick}
-            collapsed={collapsed}
-            onToggle={onToggle}
-          />
-        );
-      })}
-    </>
-  );
-}
-
-function TocNode({
-  entry,
-  nodeKey,
-  depth,
-  itemClass,
-  activeSet,
-  resolve,
-  onPick,
-  collapsed,
-  onToggle,
-}: {
-  entry: TocEntry;
-  nodeKey: string;
-  depth: number;
-  itemClass: string;
-  activeSet: Set<string>;
-  resolve: (href: string) => string | undefined;
-  onPick: (cid: string, href?: string) => void;
-  collapsed: Set<string>;
-  onToggle: (key: string) => void;
-}) {
-  const hasKids = !!entry.children && entry.children.length > 0;
-  const open = !collapsed.has(nodeKey);
-  const cid = entry.href ? resolve(entry.href) : undefined;
-  const active = entry.href ? activeSet.has(entry.href) : false;
-  const toggle = (ev: ReactMouseEvent) => {
-    ev.stopPropagation();
-    onToggle(nodeKey);
-  };
-  const labelClick = () => {
-    // The href travels with the id: a nav entry usually points at a section
-    // inside the document (#filepos…), not at the document's top.
-    if (cid) onPick(cid, entry.href);
-    else if (hasKids) onToggle(nodeKey);
-  };
-  return (
-    <>
-      <div className="toc-row" style={{ paddingLeft: depth * 16 }}>
-        {hasKids ? (
-          <button
-            type="button"
-            className="toc-caret"
-            onClick={toggle}
-            aria-label={open ? '折叠' : '展开'}
-          >
-            <Caret open={open} />
-          </button>
-        ) : (
-          <span className="toc-caret toc-caret-empty" />
-        )}
-        <button
-          type="button"
-          className={`${itemClass}${active ? ' active' : ''}${hasKids ? ' group' : ''}`}
-          style={{ padding: '7px 12px' }}
-          onClick={labelClick}
-          title={entry.title}
-          disabled={!cid && !hasKids}
-        >
-          {entry.title || '(无标题)'}
-        </button>
-      </div>
-      {hasKids && open && (
-        <TocTree
-          entries={entry.children!}
-          depth={depth + 1}
-          itemClass={itemClass}
-          activeSet={activeSet}
-          resolve={resolve}
-          onPick={onPick}
-          collapsed={collapsed}
-          onToggle={onToggle}
-          pathBase={nodeKey}
-        />
-      )}
-    </>
-  );
-}
-const posKey = (id: string) => `epubmaker.pos.${id}`;
-
-/** The 目录 / 文件 switch. It only exists when the book has a nav to switch to:
- *  a book without one has exactly one possible view, and a control that cannot
- *  change anything is a question with no answer. */
-function TocSeg({ view, onChange }: { view: TocView; onChange: (v: TocView) => void }) {
-  return (
-    <span className="toc-seg" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={view === 'nav'}
-        className={view === 'nav' ? 'on' : ''}
-        onClick={() => onChange('nav')}
-        title="按书的目录（EPUB nav / NCX），原样显示"
-      >
-        目录
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={view === 'file'}
-        className={view === 'file' ? 'on' : ''}
-        onClick={() => onChange('file')}
-        title="按文件（spine 文档），每份文档一行"
-      >
-        文件
-      </button>
-    </span>
-  );
-}
-
-/** "Locate current chapter" — the same icon in all three TOC surfaces. */
-function TocLocate({ onClick }: { onClick: () => void }) {
-  return (
-    <button
-      className="toc-locate"
-      title="定位到当前章节"
-      onClick={onClick}
-      aria-label="定位到当前章节"
-    >
-      <svg
-        viewBox="0 0 24 24"
-        width="15"
-        height="15"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        <circle cx="12" cy="12" r="3" />
-        <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
-      </svg>
-    </button>
-  );
-}
-
-/** One list, two sources. The nav is drawn as the tree it is; the file view is
- *  one row per spine document, numbered, which is the only way to reach a
- *  document the nav never names. */
-function TocList({
-  view,
-  toc,
-  chapters,
-  itemClass,
-  activeSet,
-  resolve,
-  onPick,
-  current,
-  openChapter,
-  collapsed,
-  onToggle,
-}: {
-  view: TocView;
-  toc: TocEntry[];
-  chapters: Chapter[];
-  itemClass: string;
-  activeSet: Set<string>;
-  resolve: (href: string) => string | undefined;
-  onPick: (cid: string, href?: string) => void;
-  current: string | null;
-  openChapter: (cid: string) => void;
-  collapsed: Set<string>;
-  onToggle: (key: string) => void;
-}) {
-  if (view === 'nav') {
-    return (
-      <TocTree
-        entries={toc}
-        itemClass={itemClass}
-        activeSet={activeSet}
-        resolve={resolve}
-        onPick={onPick}
-        collapsed={collapsed}
-        onToggle={onToggle}
-      />
-    );
-  }
-  return (
-    <>
-      {chapters.map((c, i) => (
-        <button
-          key={c.id}
-          className={`${itemClass}${c.id === current ? ' active' : ''}`}
-          onClick={() => openChapter(c.id)}
-          title={c.title}
-        >
-          <span className="num">{String(i + 1).padStart(2, '0')}</span>
-          {c.title}
-        </button>
-      ))}
-    </>
-  );
-}
 
 // restore carries a layout-independent source character offset (not a page
 // number), so the target page is re-derived from the current layout.
@@ -572,11 +166,6 @@ type AIPanelState =
   | { kind: 'summary' }
   | null;
 
-// A page turn the finger is holding. `follow` is the drag itself — the page
-// sits exactly where the thumb has dragged it; `settle` is the release, where
-// the same slide carries it to whichever end the gesture earned.
-type TurnDrag = { dir: 1 | -1; phase: 'follow' | 'settle' };
-
 // Echoes the sentence the word came from with the word itself marked. The
 // sentence is plain text lifted off the page, so the only markup in it is the
 // one this function adds.
@@ -623,190 +212,7 @@ const PREVIEW_SOURCE: Record<Preview['source'], { back: string; hint: string }> 
 // there is nothing to open.
 const ANCHOR_ID = '__vocab_anchor';
 
-/** A range that can be wrapped by applyHighlights. Real annotations satisfy it
- * structurally; the anchor mark is a bare literal. */
-type Highlight = { id: string; startOffset: number; endOffset: number; color?: string };
-
-// Keeps a fixed-position overlay anchored to a point on screen *and* fully
-// inside the viewport. Two problems this solves, both visible at the margins of
-// the reader: a card centred on a word near the right edge loses half its width
-// off-screen, and a card opened near the bottom is cut off vertically.
-//
-// The size is only known after layout, so the overlay starts hidden and is
-// revealed once measured — otherwise it would paint once at its clipped
-// position. `revision` re-measures when the content changes height, e.g. when
-// the dictionary card grows its "already saved" footer.
-//
-// Re-measuring on a size change of the element itself, rather than on a list of
-// state keys, is what keeps a card that GROWS in place. The dictionary card is
-// placed while it is still short and then grows: a cached AI answer arrives a
-// moment later (reopening a word that was asked about before), an image or a
-// font swap re-wraps the text, "加入生词本" turns into one line of text. Each of
-// those pushed the bottom of the card past the window edge, because the clamp
-// applied at open time was computed against the old height.
-function useAnchoredOverlay(
-  anchor: Anchor | null,
-  prefer: 'above' | 'below',
-  gap: number,
-  revision: unknown,
-) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!anchor || !el) {
-      setPos(null);
-      return;
-    }
-    const measure = () => {
-      const vp = readViewport();
-      const next = placeOverlay(
-        anchor,
-        { width: el.offsetWidth, height: el.offsetHeight },
-        { width: vp.w, height: vp.h },
-        prefer,
-        gap,
-      );
-      // visualViewport fires `scroll` continuously while the page moves under a
-      // raised keyboard; re-rendering for an unchanged position would fight the
-      // browser for no reason.
-      setPos((prev) => (prev && prev.left === next.left && prev.top === next.top ? prev : next));
-    };
-    measure();
-    window.addEventListener('resize', measure);
-    // The keyboard opening changes visualViewport without necessarily firing a
-    // window resize, and it moves the card's anchor with it (scroll). Both are
-    // reasons to re-place, not to land the card half under the keyboard.
-    const vv = window.visualViewport;
-    vv?.addEventListener('resize', measure);
-    vv?.addEventListener('scroll', measure);
-    // Anything that changes the overlay's own height re-places it. Observing the
-    // element is the only way to catch content that arrives asynchronously and
-    // silently (the cached AI answer), and it costs nothing when nothing moves:
-    // the observer fires on size, and `setPos` returns the previous object when
-    // the position is unchanged.
-    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => measure());
-    ro?.observe(el);
-    return () => {
-      window.removeEventListener('resize', measure);
-      vv?.removeEventListener('resize', measure);
-      vv?.removeEventListener('scroll', measure);
-      ro?.disconnect();
-    };
-  }, [anchor?.x, anchor?.top, anchor?.bottom, prefer, gap, revision]);
-
-  return { ref, pos };
-}
-
-// Overlays are invisible for the single frame before their measured size is
-// known, so they never paint once at a clipped position.
-function overlayStyle(pos: { left: number; top: number } | null) {
-  return pos
-    ? { left: pos.left, top: pos.top, visibility: 'visible' as const }
-    : { left: 0, top: 0, visibility: 'hidden' as const };
-}
-
 const COLORS = ['yellow', 'green', 'red'] as const;
-
-/* ----------------------------- text-offset helpers ----------------------------- */
-
-// Snapshot of a client rect for React state.
-function snapRect(r: DOMRect): { left: number; top: number; right: number; bottom: number } {
-  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-}
-
-// First and last line fragment of a selection: where the two drag handles sit.
-function selectionEndRects(range: Range): { first: DOMRect; last: DOMRect } | null {
-  const list = range.getClientRects();
-  if (list.length === 0) return null;
-  return { first: list[0], last: list[list.length - 1] };
-}
-
-// The line fragment of `rects` that a point falls on, if any.
-//
-// getBoundingClientRect() is the UNION of those fragments, and one range in
-// particular lies about itself: the character right after a soft-hyphen (U+00AD)
-// line break — print-converted EPUBs ship them inside words — reports an empty
-// run at the end of the previous line plus its own glyph, so the union is a box
-// as wide as the column and two lines tall. Every point on the following line
-// then looks like it sits on that one character, and every tap there resolves
-// to the hyphenated word. Matching fragment by fragment keeps the answer local
-// to where the glyph is actually painted.
-function fragmentAt(
-  rects: ArrayLike<DOMRect>,
-  x: number,
-  y: number,
-  padX: number,
-  padY: number,
-): DOMRect | null {
-  for (let i = 0; i < rects.length; i++) {
-    const r = rects[i];
-    if (r.width <= 0) continue;
-    if (x >= r.left - padX && x <= r.right + padX && y >= r.top - padY && y <= r.bottom + padY) {
-      return r;
-    }
-  }
-  return null;
-}
-
-// The word a notebook jump points at. Offsets are stored as "where the
-// selection started", so the stored surface text is trusted while it still
-// matches and a word run is used when it has gone stale or was never stored.
-function wordRangeAt(
-  root: HTMLElement,
-  offset: number,
-  candidates: string[],
-): { start: number; end: number } | null {
-  const text = root.textContent || '';
-  if (offset < 0 || offset >= text.length) return null;
-  const rest = text.slice(offset, offset + 64);
-  for (const c of candidates) {
-    const needle = (c || '').trim();
-    if (needle && rest.toLowerCase().startsWith(needle.toLowerCase())) {
-      return { start: offset, end: offset + needle.length };
-    }
-  }
-  const m = /^[A-Za-z][A-Za-z'’-]*/.exec(rest);
-  return m ? { start: offset, end: offset + m[0].length } : null;
-}
-
-// Wraps the character ranges of each annotation in <mark> elements. Operates on
-// the raw text nodes of `root` (run after innerHTML is set, before any mutation).
-function applyHighlights(root: HTMLElement, anns: Highlight[]) {
-  const sorted = [...anns].sort((x, y) => x.startOffset - y.startOffset);
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const textNodes: Text[] = [];
-  let n: Node | null;
-  while ((n = walker.nextNode())) textNodes.push(n as Text);
-
-  let global = 0;
-  for (const node of textNodes) {
-    const len = node.textContent?.length ?? 0;
-    const ns = global;
-    const ne = global + len;
-    global = ne;
-    const overlaps = sorted.filter((a) => a.endOffset > ns && a.startOffset < ne);
-    if (overlaps.length === 0) continue;
-
-    const frag = document.createDocumentFragment();
-    let p = ns;
-    for (const a of overlaps) {
-      const a0 = Math.max(a.startOffset, ns);
-      const a1 = Math.min(a.endOffset, ne);
-      if (a0 > p)
-        frag.appendChild(document.createTextNode(node.textContent!.slice(p - ns, a0 - ns)));
-      const mark = document.createElement('mark');
-      mark.className = 'hl hl-' + (a.color || 'yellow');
-      mark.dataset.annId = a.id;
-      mark.textContent = node.textContent!.slice(a0 - ns, a1 - ns);
-      frag.appendChild(mark);
-      p = a1;
-    }
-    if (p < ne) frag.appendChild(document.createTextNode(node.textContent!.slice(p - ns)));
-    node.parentNode?.replaceChild(frag, node);
-  }
-}
 
 /* ----------------------------- component ----------------------------- */
 
@@ -875,6 +281,11 @@ export default function Reader() {
   const turnSensRef = useRef(turnSens);
   turnSensRef.current = turnSens;
 
+  // 点两侧翻页. Live state so the Aa sheet answers a tap immediately: the tap
+  // router reads this value on every tap, so no listener has to be re-registered
+  // (which is why `turnSens` needs a ref and this does not).
+  const [tapTurn, setTapTurn] = useState<boolean>(tapTurnEnabled);
+
   // paged reading state
   const [pageIndex, setPageIndex] = useState(0);
   const [pageCount, setPageCount] = useState(1);
@@ -885,52 +296,6 @@ export default function Reader() {
   const [stripCols, setStripCols] = useState(1);
   const [pagesPerView, setPagesPerView] = useState(1);
 
-  /* ---- 听书 ---- */
-  const [listen, setListen] = useState<ListenState | null>(null);
-  // Rectangles of the sentence being spoken, painted by a fixed layer above the
-  // page. Never spans injected into the text: the chapter DOM belongs to React.
-  const [listenMarks, setListenMarks] = useState<MarkBox[]>([]);
-  const [listenSheet, setListenSheet] = useState(false);
-  // Whether the page still follows the voice. A manual turn says "I want to
-  // look over here": the reading must not drag the page back a second later,
-  // which is exactly what it did — every sentence start re-paged, so a swipe
-  // looked like it had never happened. The bar keeps the way home.
-  const [following, setFollowing] = useState(true);
-  const followRef = useRef(true);
-  /** When the reader's own code last scrolled the text (following the voice,
-   * restoring a position). A scroll inside this window is ours, not a signal
-   * that the reader went somewhere else. */
-  const autoScrollAtRef = useRef(0);
-  const [edgeVoices, setEdgeVoices] = useState<Array<{ name: string; label: string }>>([]);
-  // Preferences outlive the session; the session snapshots them when it starts
-  // so changing the rate mid-chapter is an explicit action, not a side effect.
-  const [listenRate, setListenRate] = useState<number>(() => {
-    const v = Number(localStorage.getItem(LISTEN_RATE_KEY));
-    return LISTEN_RATES.includes(v) ? v : 1;
-  });
-  const [listenEngine, setListenEngine] = useState<TtsEngine>(() =>
-    localStorage.getItem(LISTEN_ENGINE_KEY) === 'online' ? 'online' : 'system',
-  );
-  const [listenVoice, setListenVoice] = useState<string>(
-    () => localStorage.getItem(LISTEN_VOICE_KEY) || 'zh-CN-XiaoxiaoNeural',
-  );
-  // The engine calls back from outside React, so the handler is reached through
-  // a ref that every render refreshes — the alternative is a closure that
-  // speaks from a chapter two pages old.
-  const listenRef = useRef<ListenState | null>(null);
-  listenRef.current = listen;
-  const spansRef = useRef<Span[]>([]);
-  const pushedRef = useRef(0);
-  const onlineRef = useRef<OnlinePlayer | null>(null);
-  const listenHandlerRef = useRef<(e: TtsEvent) => void>(() => {});
-  // Same trick for the notification's buttons: they arrive on a channel the
-  // host owns, installed once, and must reach the session as it is *now*.
-  const listenCmdRef = useRef<(c: ListenCommand) => void>(() => {});
-  /** The last now-playing record handed to the host, as JSON. Publishing is a
-   * side effect with a real cost on the phone (a notification rebuild), and the
-   * session object is recreated on every sentence — so equality is judged on
-   * what the widget actually shows, not on the object identity. */
-  const nowPlayingRef = useRef('');
   const [chromeOpen, setChromeOpen] = useState(false);
   const [chromeHover, setChromeHover] = useState(false);
   // Resolved once: the pointer class of a device does not change mid-session,
@@ -960,7 +325,7 @@ export default function Reader() {
   const turnFxTimer = useRef(0);
   useEffect(() => () => window.clearTimeout(turnFxTimer.current), []);
 
-  // A page turn the FINGER owns (touch), see beginDragTurn. While the finger is
+  // A page turn the FINGER owns (touch), see `usePageTurns.ts`. While the finger is
   // down the page follows it exactly, with no easing at all — a turn that eases
   // is a turn that reports the gesture rather than obeying it. The release
   // decides the rest, and both endings are the same slide, so "half a page,
@@ -973,7 +338,7 @@ export default function Reader() {
   const dragLayerRef = useRef<HTMLDivElement>(null);
   const veilRef = useRef<HTMLDivElement>(null);
   // The tag hanging out of the page's top edge, and the gesture that pulls it
-  // out (see the touch effect). Both are written straight to the DOM for the
+  // out (see `usePageTurns.ts`). Both are written straight to the DOM for the
   // same reason the page turn is: this runs on every touchmove.
   const tagWrapRef = useRef<HTMLDivElement>(null);
   const tagRef = useRef<HTMLDivElement>(null);
@@ -999,24 +364,10 @@ export default function Reader() {
   // measured and painted: the peek is covering the page during the swap, so
   // nothing underneath it may be exposed first.
   const peekHandoffRef = useRef(false);
-  // Measured band geometry, per veil element (see placeBand).
-  const bandGeomRef = useRef<{ el: HTMLElement; w: number; bw: number } | null>(null);
-  // The live drag: how far the page is pulled, in px, where the finger picked
-  // it up, how it must end, and whether the release slide is the thing running
-  // now. Deliberately not state — it changes every frame and nothing renders
-  // from it.
-  const dragTurnRef = useRef<{
-    dir: 1 | -1;
-    px: number;
-    origin: number;
-    commit: boolean;
-    settling: boolean;
-    // What the gesture is turning: a page of this chapter, or — at a chapter
-    // edge, with the neighbour's page in the peek — the chapter itself.
-    kind: 'page' | 'chapter';
-  } | null>(null);
-  const dragEndTimer = useRef(0);
-  useEffect(() => () => window.clearTimeout(dragEndTimer.current), []);
+  // The chapter handoff (see measureAndLayout) lives above the page-turn hook's
+  // call site and cannot call into it, so the one operation it needs — put the
+  // drag down together with the peek — is borrowed through this.
+  const dropDragRef = useRef<() => void>(() => {});
 
   // book-page geometry (proportions like a real paperback)
   const [stageWidth, setStageWidth] = useState(0);
@@ -1220,6 +571,10 @@ export default function Reader() {
   // mouseup must not turn a second one.
   const dragRef = useRef<{ x: number; y: number; fired: boolean } | null>(null);
   const turnedAtRef = useRef(0);
+  // When a touch tap was last answered. `routeTap()` is the only router for one
+  // (ADR-43); this is what keeps a WebView that still synthesises a click after
+  // the prevented touchstart from answering the same tap twice.
+  const tapAtRef = useRef(0);
   const pageIntentRef = useRef<PageIntent>(null);
   // Layout-independent restore target: a source character offset to land on.
   // Kept in a ref (not a one-shot intent) so it survives across measure passes
@@ -1234,6 +589,12 @@ export default function Reader() {
   // text offset by the first measure pass / scroll restore that holds that
   // chapter, because the element only exists once the HTML is in the DOM.
   const anchorJumpRef = useRef<{ cid: string; anchor: string } | null>(null);
+  // Bumped by every anchor jump. The scroll effect below is keyed on safeHtml,
+  // which does not change when the destination is in the chapter already on
+  // screen — a footnote that points further down the same document. Without a
+  // counter the effect never runs and the reader stays where it was, with the
+  // pending jump sitting unconsumed in the ref.
+  const [anchorNonce, setAnchorNonce] = useState(0);
   // The chapter whose html was last handed to setHtml. setCurrent immediately
   // re-runs the render effect (the annotation list changed) while the DOM
   // still holds the PREVIOUS chapter, and that pass can beat the
@@ -1241,6 +602,69 @@ export default function Reader() {
   // last page instead of the new one's. Stamped at setHtml time, in both the
   // success and the failure branch, so a failed load still releases intents.
   const htmlChapterRef = useRef<string | null>(null);
+
+  /* ---- reader heartbeat ----
+     A frozen reader leaves nothing behind: no error, no failed call, just a
+     screen that stops answering. One line every fifteen seconds turns that into
+     a timeline — heartbeats that keep coming while the page does not move point
+     at the compositor, heartbeats that stop point at the main thread. Assigned
+     on every render so the interval can be registered once and still see the
+     current page; re-registering it per page turn would also reset the phase,
+     which is exactly what makes a gap unreadable. */
+  const beatRef = useRef({
+    page: 0,
+    pages: 1,
+    mode: '',
+    cid: '',
+    html: '',
+    fx: false,
+    peek: false,
+    pv: false,
+  });
+  beatRef.current = {
+    page: pageIndex,
+    pages: pageCount,
+    mode,
+    cid: shortId(current),
+    html: shortId(htmlChapterRef.current),
+    fx: fxOut,
+    peek: !!peek,
+    pv: !!preview,
+  };
+  useEffect(() => {
+    // A hidden WebView is meant to be silent, and a frozen one writes nothing at
+    // all: both show up as a gap in the file, so skip the noise rather than
+    // filling it with identical lines.
+    const beat = () => {
+      if (document.hidden) return;
+      // File only: 240 lines an hour would otherwise own the 300-entry ring the
+      // 诊断日志 page shows (see logx.LevelTrace).
+      readerTrace('心跳', beatRef.current);
+    };
+    beat();
+    const timer = window.setInterval(beat, 15000);
+    // A main-thread stall long enough to look like a freeze leaves a longtask
+    // entry behind even when it leaves no error. 800ms is well under the point
+    // where a reader would call it 卡住 and well over a slow layout pass.
+    let observer: PerformanceObserver | null = null;
+    if (typeof PerformanceObserver !== 'undefined') {
+      try {
+        observer = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) {
+            if (e.duration >= 800)
+              readerLog('warn', '长任务', { ms: Math.round(e.duration), ...beatRef.current });
+          }
+        });
+        observer.observe({ entryTypes: ['longtask'] });
+      } catch {
+        observer = null; // not every engine has longtask
+      }
+    }
+    return () => {
+      window.clearInterval(timer);
+      observer?.disconnect();
+    };
+  }, []);
   const locationUsedRef = useRef(false);
   // A selection to raise once the jump target is actually on screen: the
   // notebook hands over the word's offsets, the annotation drawer the line's.
@@ -1252,6 +676,10 @@ export default function Reader() {
   // Used to derive a page number from a stored offset (bookmark / annotation /
   // progress) and vice-versa, so layout changes (font size / window) don't drift.
   const offsetMapRef = useRef<Array<{ offset: number; page: number }>>([]);
+  // Which chapter that map describes. A map outlives the chapter it was built
+  // for (nothing clears it on a chapter change), and an offset read from it
+  // would then point into text that is no longer on screen.
+  const mapCidRef = useRef<string | null>(null);
   // Always holds the latest measureAndLayout so callbacks captured in long-lived
   // effects (e.g. the ResizeObserver, which only re-binds on mode change) never
   // run a stale closure with outdated state.
@@ -1270,6 +698,11 @@ export default function Reader() {
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   });
+  // A resize was refused because a field had focus and the view had shrunk —
+  // i.e. it looked like a soft keyboard. The refusal is a deferral, not a
+  // verdict: the moment that field is done, the page still has to fit (see the
+  // focusout listener in the measure effect).
+  const keyboardSkipRef = useRef(false);
 
   // Mirrors tocDocked into a ref so measureAndLayout (which reads the window
   // size from winSizeRef) can also subtract the dock width for page geometry
@@ -1303,6 +736,10 @@ export default function Reader() {
           (prog && exists(prog.chapterId) && prog.chapterId) ||
           cs[0]?.id ||
           null;
+        // The fold is seeded here, not in an effect: an effect would paint the
+        // outline once with every group open and fold it a frame later, which
+        // on 三体 is a 200-row jump under the reader's eyes.
+        setTocCollapsed(initialTocFold(tocEntries ?? [], cs.find((c) => c.id === target)?.href));
         if (prog && prog.chapterId === target && prog.positionOffset > 0) {
           restoreOffsetRef.current = prog.positionOffset;
           restoreCidRef.current = target;
@@ -1375,6 +812,7 @@ export default function Reader() {
     [fontOverride],
   );
   useEffect(() => localStorage.setItem(TURN_SENSITIVITY_KEY, turnSens), [turnSens]);
+  useEffect(() => localStorage.setItem(TAP_TURN_KEY, tapTurn ? '1' : '0'), [tapTurn]);
 
   // Registers the selected reading font once per change and re-measures the
   // paged layout after the face is really loaded: a font swap changes every
@@ -1468,7 +906,12 @@ export default function Reader() {
   useEffect(() => {
     if (mode !== 'scroll' || !anchorJumpRef.current) return;
     if (!contentRef.current) return;
-    const off = takeAnchorOffset(current);
+    // Ask about the chapter the DOM actually holds, not the one that was just
+    // selected: on a cross-chapter jump the first pass runs while the body is
+    // still the previous chapter, and a lookup against the new id would find no
+    // anchor, consume the pending jump anyway and drop it. The measure pass has
+    // always done it this way; the scroll path did not.
+    const off = takeAnchorOffset(htmlChapterRef.current);
     if (off === null) return;
     const after = scrollTextTo(off);
     if (!after) return;
@@ -1482,7 +925,7 @@ export default function Reader() {
     const timer = window.setTimeout(() => setFlash(null), 1400);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [safeHtml, mode]);
+  }, [safeHtml, mode, anchorNonce]);
 
   // The word a 生词本 jump points at stays lit for as long as you are on the
   // page — the highlight marks the spot; no menus are raised by themselves.
@@ -1545,13 +988,35 @@ export default function Reader() {
     // were registered once against a null ref and never again, so a window
     // resize, a rotation or a viewport change never re-paginated the book.
     if (!stage) return;
+    // The flag belongs to THIS registration, not to the reader. It says "a
+    // measurement was skipped and is owed", and the `focusout` that pays it
+    // back is registered below, in the same breath — so a mark left behind by
+    // an effect that has already been torn down is a debt no one can collect
+    // any more. It is paid by accident often enough to look harmless (the next
+    // `update` clears it as soon as the field is gone), but "often enough" is
+    // not a rule: focus a field, switch to scroll mode, switch back, and the
+    // paged listener came back owing a measurement it had already been served.
+    keyboardSkipRef.current = false;
     const update = () => {
       const next = readViewport();
       // A soft keyboard shrinking the view must not re-paginate the chapter: the
       // page count would change while the reader is typing an annotation and
       // change back when the keyboard closes, so the text would jump twice per
       // comment. The overlays follow the keyboard themselves; the page does not.
-      if (next.keyboard && next.h < winSizeRef.current.h) return;
+      //
+      // Two things make this a deferral rather than a permanent verdict. A
+      // change in WIDTH is never a keyboard (rotation, a split screen, the
+      // window being dragged narrower), so it is always obeyed. And a skip is
+      // remembered: `focusout` below re-runs the measurement once the field is
+      // done. Without both, a device that leaves the composer focused after the
+      // keyboard goes away — Android does — froze the geometry for the rest of
+      // the session: the sheet stayed 844 tall inside a 600px window.
+      const sameWidth = next.w === winSizeRef.current.w;
+      if (next.keyboard && sameWidth && next.h < winSizeRef.current.h) {
+        keyboardSkipRef.current = true;
+        return;
+      }
+      keyboardSkipRef.current = false;
       // Snapshot the window size synchronously so measureAndLayout reads a
       // fresh value even if the inner element's clientWidth lags the resize.
       winSizeRef.current = { w: next.w, h: next.h };
@@ -1560,6 +1025,13 @@ export default function Reader() {
       // Re-measure on every size change so the page count (1 vs 2) and sheet
       // geometry adapt to the window.
       scheduleMeasure();
+    };
+    // The other half of the keyboard guard: a skip that was a keyboard is paid
+    // back here, and one that was not is corrected as soon as it is clear.
+    const onFocusOut = () => {
+      if (!keyboardSkipRef.current) return;
+      keyboardSkipRef.current = false;
+      update();
     };
     // The ResizeObserver catches layout changes of the stage element. In the
     // Wails WebView2 shell a window resize does NOT reliably re-fire a
@@ -1575,11 +1047,15 @@ export default function Reader() {
     window.addEventListener('resize', update);
     const vv = window.visualViewport;
     vv?.addEventListener('resize', update);
+    // Capture phase: the field that had focus may be inside a sheet that is
+    // about to unmount, and focusout does not bubble from a removed node.
+    document.addEventListener('focusout', onFocusOut, true);
     update();
     return () => {
       ro.disconnect();
       window.removeEventListener('resize', update);
       vv?.removeEventListener('resize', update);
+      document.removeEventListener('focusout', onFocusOut, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, html]);
@@ -1661,6 +1137,7 @@ export default function Reader() {
       cum += len;
     }
     offsetMapRef.current = samples;
+    mapCidRef.current = htmlChapterRef.current;
   }
 
   // Maps a layout-independent source character offset to the visual page it
@@ -1717,436 +1194,6 @@ export default function Reader() {
   // 第6章 while the 第7章 heading sits halfway down the same page.
   function offsetAfterLastPage(): number {
     return pageStartOffset(pageIndex + pagesPerView) ?? Number.MAX_SAFE_INTEGER;
-  }
-
-  /* ---- 听书: the session ------------------------------------------------ */
-
-  function listenVoiceLabel(): string {
-    return edgeVoices?.find((v) => v.name === listenVoice)?.label || '在线音色';
-  }
-
-  /** The reader took the page into their own hands. Reading carries on; the
-   * page and the band stop chasing the voice until the reader asks for them
-   * back. Without this every sentence start re-paged the reader a second after
-   * a swipe, so a manual turn looked like it had been ignored. */
-  function pauseFollow() {
-    if (!listenRef.current || !followRef.current) return;
-    followRef.current = false;
-    setFollowing(false);
-    setListenMarks([]);
-    ttsLog('debug', '手动翻页，暂停跟随', `第 ${(listenRef.current.index || 0) + 1} 句`);
-  }
-
-  /** Back to where the voice is, and follow it again from here. */
-  function resumeFollow() {
-    followRef.current = true;
-    setFollowing(true);
-    const L = listenRef.current;
-    if (L) showListenSpan(L.index);
-  }
-
-  /** Silences every engine at once. Called before any restart, so a sentence is
-   * never read twice by two engines that both think they are in charge. */
-  function clearListenEngine() {
-    nativeTts()?.clear();
-    onlineRef.current?.stop();
-    onlineRef.current = null;
-    webStop();
-  }
-
-  function pushSpan(i: number, L: ListenState) {
-    const span = spansRef.current[i];
-    if (!span) return;
-    const sid = String(i);
-    if (L.engine === 'online') {
-      if (!onlineRef.current) onlineRef.current = new OnlinePlayer(L.voice, L.rate);
-      onlineRef.current.push(sid, span.text);
-      return;
-    }
-    const native = nativeTts();
-    if (native) {
-      native.speak(sid, span.text, L.rate);
-      return;
-    }
-    // Desktop: Web Speech is the engine, and the only one that needs no bridge.
-    if (!webSpeak(sid, span.text, L.rate)) {
-      toast('这台设备没有可用的朗读引擎', 'error');
-      stopListen();
-    }
-  }
-
-  /** Keeps the engine fed, starting at sentence `from`.
-   *
-   * The window is engine-shaped on purpose. The system engine queues inside
-   * Android, where the queue keeps playing with the screen off and JS frozen —
-   * so it gets the whole rest of the chapter, and the reading does not stop at
-   * the fourth sentence after the phone goes dark. The online voice is fetched
-   * per sentence over the network: handing it a whole chapter would mean 40
-   * simultaneous requests and no chance to cancel them, so it stays a window. */
-  function pumpListen(from: number) {
-    const L = listenRef.current;
-    if (!L) return;
-    const spans = spansRef.current;
-    const limit = L.engine === 'system' ? spans.length : from + LISTEN_WINDOW;
-    while (pushedRef.current < spans.length && pushedRef.current < limit) {
-      pushSpan(pushedRef.current, L);
-      pushedRef.current += 1;
-    }
-  }
-
-  /** On-screen boxes for one sentence, filtered to what is actually visible:
-   * the paged strip holds the whole chapter, so an off-page column has real
-   * coordinates that would paint the band somewhere off the paper. */
-  function spanRects(span: Span): DOMRect[] {
-    const root = contentRef.current;
-    if (!root) return [];
-    const a = textNodeAt(root, span.start);
-    const b = textNodeAt(root, Math.max(span.start, span.end - 1));
-    if (!a || !b) return [];
-    const range = document.createRange();
-    range.setStart(a.node, Math.min(a.offset, (a.node.textContent || '').length));
-    range.setEnd(b.node, Math.min(b.offset + 1, (b.node.textContent || '').length));
-    const view = stageRef.current?.getBoundingClientRect();
-    return Array.from(range.getClientRects()).filter((r) => {
-      if (r.width < 2 || r.height < 2) return false;
-      if (!view) return true;
-      return (
-        r.right > view.left && r.left < view.right && r.bottom > view.top && r.top < view.bottom
-      );
-    });
-  }
-
-  function paintListen(span: Span) {
-    setListenMarks(
-      spanRects(span).map((r) => ({
-        left: r.left,
-        top: r.top,
-        width: r.width,
-        height: r.height,
-      })),
-    );
-  }
-
-  /** Scroll mode has no pages: bring the sentence into view when the reading
-   * walks past the bottom of the screen, and leave it alone otherwise (a jump
-   * every sentence would feel like the page is being dragged). */
-  function revealSpan(span: Span) {
-    const scroller = mainRef.current;
-    if (!scroller) return;
-    const rects = spanRects(span);
-    if (rects.length === 0) return;
-    const box = scroller.getBoundingClientRect();
-    const top = rects[0].top;
-    const bottom = rects[rects.length - 1].bottom;
-    if (top >= box.top + 24 && bottom <= box.bottom - 24) return;
-    // Tell the scroll listener this one is ours, so following the voice does
-    // not read as the reader scrolling away.
-    autoScrollAtRef.current = Date.now();
-    scroller.scrollTo({
-      top: scroller.scrollTop + (top - box.top) - box.height / 3,
-      behavior: 'smooth',
-    });
-  }
-
-  /** Puts the sentence on screen: turns the page if it lives on another one,
-   * then paints the band once the layout has settled. Both frames test that the
-   * session is still alive first — a stop that lands inside the two frames would
-   * otherwise be followed by a repaint, leaving a band on the page with nothing
-   * left to clear it.
-   *
-   * Does nothing at all once the reader has turned away: their page is theirs
-   * until they ask for the voice's again. */
-  function showListenSpan(i: number) {
-    if (!followRef.current) return;
-    const span = spansRef.current[i];
-    if (!span) return;
-    if (mode === 'paged') {
-      const target = pageIndexForOffset(span.start);
-      if (target !== pageIndex) setPageIndex(target);
-      // Two frames: the first lets the strip move, the second measures it.
-      window.requestAnimationFrame(() =>
-        window.requestAnimationFrame(() => {
-          if (listenRef.current) paintListen(span);
-        }),
-      );
-      return;
-    }
-    window.requestAnimationFrame(() => {
-      if (!listenRef.current) return;
-      revealSpan(span);
-      paintListen(span);
-    });
-  }
-
-  /** Starts (or restarts) a session at `fromOffset` — the current page, a
-   * selection, or the beginning of a chapter that was just opened. */
-  function startListen(fromOffset?: number) {
-    const avail = ttsAvailability();
-    // The online voice is fetched by the backend and played by an <audio>
-    // element, so it needs neither the phone's engine nor Web Speech: only the
-    // local engines have to prove they exist.
-    if (listenEngine !== 'online' && !avail.system && !avail.web) {
-      toast('这台设备没有可用的朗读引擎', 'error');
-      return;
-    }
-    const spans = chapterSpans(safeHtml);
-    if (spans.length === 0) {
-      toast('这一章没有可朗读的文字', 'info');
-      return;
-    }
-    const base =
-      fromOffset !== undefined
-        ? fromOffset
-        : mode === 'paged'
-          ? offsetForPage(pageIndex)
-          : offsetAtViewportTop();
-    const at = spanIndexAt(spans, base);
-    clearListenEngine();
-    spansRef.current = spans;
-    pushedRef.current = at;
-    followRef.current = true;
-    setFollowing(true);
-    const L: ListenState = {
-      playing: true,
-      index: at,
-      engine: listenEngine,
-      rate: listenRate,
-      voice: listenVoice,
-    };
-    listenRef.current = L;
-    setListen(L);
-    prepareTts(L.engine);
-    pumpListen(at);
-    showListenSpan(at);
-    ttsLog(
-      'info',
-      '开始朗读',
-      `${chapters.find((c) => c.id === current)?.title || ''} · 第 ${at + 1}/${spans.length} 句 · ` +
-        `引擎 ${L.engine === 'online' ? `在线 ${listenVoiceLabel()}` : '系统'} · 语速 ${L.rate}×`,
-    );
-  }
-
-  function stopListen() {
-    const L = listenRef.current;
-    if (L) ttsLog('info', '退出听书', `停在第 ${L.index + 1} 句`);
-    clearListenEngine();
-    listenRef.current = null;
-    setListen(null);
-    setListenMarks([]);
-    setListenSheet(false);
-    followRef.current = true;
-    setFollowing(true);
-  }
-
-  /** Play / pause. Pausing keeps the position: the bar stays, and pressing play
-   * again re-reads the sentence that was interrupted. */
-  function toggleListen() {
-    const L = listenRef.current;
-    if (!L) {
-      startListen();
-      return;
-    }
-    if (L.playing) {
-      clearListenEngine();
-      const paused = { ...L, playing: false };
-      listenRef.current = paused;
-      setListen(paused);
-      ttsLog('info', '暂停朗读', `第 ${L.index + 1} 句`);
-      return;
-    }
-    const resumed = { ...L, playing: true };
-    listenRef.current = resumed;
-    setListen(resumed);
-    pushedRef.current = L.index;
-    // Pressing play is a request to listen, not to look at the page the reader
-    // left behind: follow the voice again from here.
-    followRef.current = true;
-    setFollowing(true);
-    pumpListen(L.index);
-    ttsLog('info', '继续朗读', `第 ${L.index + 1} 句`);
-  }
-
-  function jumpListen(delta: number) {
-    const L = listenRef.current;
-    if (!L) return;
-    const total = spansRef.current.length;
-    const at = L.index + delta;
-    // Past either end of the chapter, the voice walks into the neighbouring
-    // one — the same thing 听书 already does on its own when a chapter runs out.
-    // Going back lands on the previous chapter's first sentence rather than its
-    // last: the reader asked for "the previous one", and a chapter is the unit
-    // they can see.
-    if (at < 0 || at >= total) {
-      const target = at < 0 ? prev : next;
-      if (!target) return;
-      ttsLog('info', at < 0 ? '上一章' : '下一章', target.title);
-      openChapter(target.id, { type: 'first' });
-      return;
-    }
-    clearListenEngine();
-    const s = { ...L, index: at, playing: true };
-    listenRef.current = s;
-    setListen(s);
-    pushedRef.current = at;
-    // 上一句/下一句 are explicit moves along the voice's own path, so they take
-    // the page back with them.
-    followRef.current = true;
-    setFollowing(true);
-    pumpListen(at);
-    showListenSpan(at);
-    ttsLog('debug', delta > 0 ? '下一句' : '上一句', `第 ${at + 1}/${spansRef.current.length} 句`);
-  }
-
-  /** A button on the media notification / lock screen / headset. The host has
-   * no idea where the voice is — it only knows which button was pressed — so
-   * every one of these is routed into the same handlers the bar uses. */
-  function onListenCommand(cmd: ListenCommand) {
-    const L = listenRef.current;
-    if (cmd === 'toggle') {
-      toggleListen();
-      return;
-    }
-    if (cmd === 'stop') {
-      if (L) stopListen();
-      return;
-    }
-    // Skipping with no session at all is a request to listen, not a no-op: the
-    // widget can outlive a reader that was rebuilt under it.
-    if (!L) {
-      startListen();
-      return;
-    }
-    jumpListen(cmd === 'next' ? 1 : -1);
-  }
-
-  function changeListenRate() {
-    const i = LISTEN_RATES.indexOf(listenRate);
-    setListenRateTo(LISTEN_RATES[(i + 1) % LISTEN_RATES.length]);
-  }
-
-  function setListenRateTo(rate: number) {
-    setListenRate(rate);
-    localStorage.setItem(LISTEN_RATE_KEY, String(rate));
-    const L = listenRef.current;
-    if (!L) return;
-    ttsLog('info', '调整语速', `${L.rate}× → ${rate}×`);
-    // The platform applies the rate per utterance, so the current sentence has
-    // to start over for the change to be audible now.
-    const s = { ...L, rate };
-    listenRef.current = s;
-    setListen(s);
-    if (!L.playing) return;
-    clearListenEngine();
-    pushedRef.current = L.index;
-    pumpListen(L.index);
-  }
-
-  function switchListenEngine(engine: TtsEngine) {
-    setListenEngine(engine);
-    localStorage.setItem(LISTEN_ENGINE_KEY, engine);
-    const L = listenRef.current;
-    if (!L) return;
-    ttsLog(
-      'info',
-      '切换朗读引擎',
-      `${L.engine === 'online' ? '在线' : '系统'} → ${engine === 'online' ? '在线' : '系统'}`,
-    );
-    const s = { ...L, engine };
-    listenRef.current = s;
-    setListen(s);
-    clearListenEngine();
-    prepareTts(engine);
-    pushedRef.current = L.index;
-    if (L.playing) pumpListen(L.index);
-  }
-
-  function switchListenVoice(voice: string) {
-    setListenVoice(voice);
-    localStorage.setItem(LISTEN_VOICE_KEY, voice);
-    const L = listenRef.current;
-    if (!L) return;
-    ttsLog('info', '切换音色', voice);
-    const s = { ...L, voice };
-    listenRef.current = s;
-    setListen(s);
-    clearListenEngine();
-    pushedRef.current = L.index;
-    if (L.playing) pumpListen(L.index);
-  }
-
-  /** Everything the engines report comes through here. Deliberately does not
-   * advance on `done`: the next sentence's `start` is what moves the page, so
-   * a paused or cleared queue cannot turn pages behind the reader's back. */
-  function onTtsEvent(e: TtsEvent) {
-    const L = listenRef.current;
-    if (!L) return;
-    if (e.type === 'start' && e.sid) {
-      const i = Number(e.sid);
-      if (!Number.isFinite(i) || i < 0 || i >= spansRef.current.length) return;
-      if (i !== L.index || !L.playing) {
-        const s = { ...L, index: i, playing: true };
-        listenRef.current = s;
-        setListen(s);
-      }
-      showListenSpan(i);
-      pumpListen(i);
-      return;
-    }
-    if (e.type === 'idle') {
-      if (e.code === 'clear' || e.code === 'shutdown') return;
-      if (e.code === 'focus_lost') {
-        // A call or another player took the audio: pause rather than talk over it.
-        const s = { ...L, playing: false };
-        listenRef.current = s;
-        setListen(s);
-        return;
-      }
-      if (pushedRef.current < spansRef.current.length) {
-        pumpListen(L.index);
-        return;
-      }
-      // The chapter is finished: read on into the next one, which is the whole
-      // point of 听书 — the reader should not have to turn a page every minute.
-      // A chapter boundary is also where following resumes: the book moved on
-      // under the reader, and there is no page of the old chapter left to hold.
-      if (next) {
-        followRef.current = true;
-        setFollowing(true);
-        ttsLog('info', '本章读完，接着读下一章', next.title);
-        openChapter(next.id, { type: 'first' });
-        return;
-      }
-      toast('全书已读完', 'success');
-      ttsLog('info', '全书读完', '');
-      stopListen();
-      return;
-    }
-    if (e.type === 'error') {
-      const code = e.code || '';
-      ttsLog('warn', '朗读失败', `${code} · 第 ${L.index + 1} 句`);
-      if (code === 'no_zh_voice') {
-        toast('手机上没有中文语音，请先在系统设置里安装中文朗读引擎', 'error');
-        stopListen();
-        return;
-      }
-      if (code === 'init_failed') {
-        toast('朗读引擎启动失败', 'error');
-        stopListen();
-        return;
-      }
-      if (code === 'online_failed' || code === 'online_playback') {
-        // The player has already given up by the time this arrives, so there is
-        // nothing left to fight: pause, drop the engine, and say it once.
-        toast('在线音色请求失败，可在听书设置里换回系统引擎', 'error');
-        const s = { ...L, playing: false };
-        listenRef.current = s;
-        setListen(s);
-        clearListenEngine();
-        return;
-      }
-      // A single failed sentence is not a reason to stop: ask for the next one.
-      pumpListen(pushedRef.current);
-    }
   }
 
   function measureAndLayout() {
@@ -2252,15 +1299,20 @@ export default function Reader() {
     setStripCols(cols);
     setPageCount(pc);
 
-    // Build the layout-independent offset->page map BEFORE deriving any page,
-    // using the geometry we just measured (cw/ch are the local, correct values
-    // — reading them from React state here could be stale within this pass).
-    buildOffsetMap(stride);
+    // Capture the source offset of the page on screen BEFORE the map is
+    // rebuilt. It has to be read in the layout the reader is looking at and
+    // then looked up in the new one; reading it after the rebuild keeps the
+    // page NUMBER and silently swaps the text, which is how a chapter that
+    // first measured short (the column strip before the web font settles) came
+    // back 18% early on the next open. Only the current chapter's map can
+    // answer this — after a chapter change the map still describes the old one.
+    const keepOffset =
+      mapCidRef.current === htmlChapterRef.current ? pageStartOffset(pageIndex) : null;
 
-    // Capture the source offset of the currently shown page so a layout change
-    // (font size / window / DPI) keeps the same text in view instead of the
-    // same (now wrong) page number.
-    const keepOffset = pageStartOffset(pageIndex);
+    // Build the layout-independent offset->page map using the geometry we just
+    // measured (cw/ch are the local, correct values — reading them from React
+    // state here could be stale within this pass).
+    buildOffsetMap(stride);
 
     // Same rule as maxPageIndex below: the last spread may be a short one, so
     // the ceiling is the last page-aligned index with content, not pc - ppv.
@@ -2357,9 +1409,7 @@ export default function Reader() {
     if (peekHandoffRef.current && landed) {
       peekHandoffRef.current = false;
       requestAnimationFrame(() => {
-        dragTurnRef.current = null;
-        placeDrag(0, true);
-        setTurnDrag(null);
+        dropDragRef.current();
         setPeek(null);
       });
     }
@@ -2396,7 +1446,7 @@ export default function Reader() {
       scroller.getBoundingClientRect().top +
       scroller.scrollTop -
       scroller.clientHeight / 3;
-    autoScrollAtRef.current = Date.now();
+    noteOwnScroll();
     scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
 
     // Measured again after scrolling so the caller's highlight lands on the
@@ -2461,11 +1511,44 @@ export default function Reader() {
   /* ---- progress persistence (paged mode) ---- */
   useEffect(() => {
     if (mode !== 'paged' || !current || preview) return;
-    const t = setTimeout(() => {
-      const off = offsetForPage(pageIndex);
+    // What got written, and why. A reader who says "it came back to the wrong
+    // page" is describing the end of a chain the log can already have: the
+    // offset here, then whatever the next mount resolved it to (ADR-60).
+    const flush = (why: string) => {
+      // While 听书 is reading, the book's one position is the sentence being
+      // heard: writing the page here would overwrite it with wherever the eyes
+      // are, and the two disagree the moment the reader turns a page to look at
+      // something else. The session writes that position (see
+      // `writeListenProgress`); this only has to not fight it.
+      const voice = voicePosRef.current;
+      const off = voice && voice.cid === current ? voice.off : offsetForPage(pageIndex);
+      readerLog('debug', '保存进度', {
+        why,
+        cid: shortId(current),
+        page: pageIndex,
+        pages: pageCount,
+        off,
+      });
       api.saveProgress(id, current, off, pageCount).catch(() => {});
-    }, 600);
-    return () => clearTimeout(t);
+    };
+    const t = setTimeout(() => flush('翻页'), 600);
+    // A debounce that has not elapsed yet is a page that never got saved: a
+    // phone freezes the WebView the moment the app goes to the background, and
+    // the freeze beats the 600ms. These two events are the last chance to
+    // write, and both fire while the DOM is still readable, so the offset is
+    // still the one on screen. `visibilitychange` is the phone's case (Home,
+    // another app), `pagehide` the tab being closed or navigated away.
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flush('切到后台');
+    };
+    const onPageHide = () => flush('离开页面');
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      clearTimeout(t);
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
+    };
   }, [mode, current, pageIndex, pageCount, id, preview]);
 
   /* ---- progress persistence (scrolling mode) ---- */
@@ -2474,19 +1557,34 @@ export default function Reader() {
     const scroller = mainRef.current;
     if (!scroller) return;
     let timer = 0;
+    const saveNow = (why: string) => {
+      // Same rule as paged mode: while the voice is reading, it owns the
+      // position, and a scroll of the reader's eyes must not overwrite it.
+      const voice = voicePosRef.current;
+      const off = voice && voice.cid === current ? voice.off : offsetAtViewportTop();
+      readerLog('debug', '保存进度', { why, mode: 'scroll', cid: shortId(current), off });
+      api.saveProgress(id, current, off, 1).catch(() => {});
+    };
     const onScroll = () => {
       // In scroll mode, scrolling IS the page turn: the reader has moved the
       // text themselves, so the voice must stop dragging it back to the
       // sentence it is reading. Our own reveal-scroll is not that.
-      if (Date.now() - autoScrollAtRef.current > 700) pauseFollow();
+      if (!recentScrollWasOurs()) pauseFollow();
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        api.saveProgress(id, current, offsetAtViewportTop(), 1).catch(() => {});
-      }, 800);
+      timer = window.setTimeout(() => saveNow('滚动'), 800);
     };
+    // Same last chance as paged mode: an 800ms debounce loses to a freeze.
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') saveNow('切到后台');
+    };
+    const onPageHide = () => saveNow('离开页面');
     scroller.addEventListener('scroll', onScroll, { passive: true });
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       scroller.removeEventListener('scroll', onScroll);
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
       window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2495,103 +1593,167 @@ export default function Reader() {
   const idx = chapters.findIndex((c) => c.id === current);
   const prev = idx > 0 ? chapters[idx - 1] : null;
   const next = idx >= 0 && idx < chapters.length - 1 ? chapters[idx + 1] : null;
-  const progressPct = chapters.length
-    ? ((idx + (pageCount ? pageIndex / pageCount : 0)) / chapters.length) * 100
-    : 0;
+  // The neighbours as the LONG-LIVED callbacks see them. The gesture listeners
+  // are registered once per chapter (see `usePageTurns.ts`): a callback captured
+  // there would otherwise still be holding the neighbours of the chapter the
+  // reader opened with, and the first turn past an edge would aim at the wrong
+  // chapter — or at none at all.
+  const nextRef = useRef(next);
+  nextRef.current = next;
+  const prevRef = useRef(prev);
+  prevRef.current = prev;
+  const currentRef = useRef<string | null>(current);
+  currentRef.current = current;
+  // Whole-book share = chapters already left behind + how far into this one.
+  // A page on screen has been read, so paged mode counts pageIndex + 1; the
+  // old pageIndex/pageCount stopped at (N-1)/N on the last page of the book
+  // (92% for a 13-chapter title), while the shelf credits that page in full.
+  // Scroll mode has no page map — `pageCount` is a placeholder there — so it
+  // keeps the chapter-index reading; adding one would jump a whole chapter on
+  // entry, and its phone chrome shows no share anyway.
+  const withinChapter =
+    mode === 'paged' && pageCount > 0 ? Math.min(1, (pageIndex + 1) / pageCount) : 0;
+  const progressPct = chapters.length ? ((idx + withinChapter) / chapters.length) * 100 : 0;
   const laidOut = sheetWidth > 0 && contentWidth > 0;
 
-  /* ---- 听书: wiring ----------------------------------------------------- */
+  /* ---- 听书: what the voice needs from the book ------------------------- */
 
-  // The engines call back from outside React; the handler is refreshed every
-  // render so it always speaks for the chapter on screen.
-  listenHandlerRef.current = onTtsEvent;
-  // Same for the notification's buttons.
-  listenCmdRef.current = onListenCommand;
+  /** Where the voice is, as a reading position. The page's own writers read it
+   *  while a session is reading so the book keeps one record with one meaning —
+   *  the sentence being heard, not the page the eyes wandered to. */
+  const voicePosRef = useRef<{ cid: string; off: number } | null>(null);
+  const pageCountLive = useRef(1);
+  pageCountLive.current = pageCount;
 
+  const chapterAfter = useCallback(
+    (cid: string) => {
+      const i = chapters.findIndex((c) => c.id === cid);
+      return i >= 0 && i < chapters.length - 1 ? chapters[i + 1] : null;
+    },
+    [chapters],
+  );
+
+  /** Speakable text of a chapter that is not on screen. The engine's queue has
+   *  to outlive the page — that is what keeps a screen-off session reading past
+   *  a chapter boundary — so the chapter after this one is rendered and split
+   *  ahead of time. Shares `peekCache` with the chapter turn: both want the
+   *  same sanitised HTML of a neighbour. */
+  const loadSpanList = useCallback(
+    async (cid: string): Promise<Span[] | null> => {
+      const cached = peekCache.current.get(cid);
+      if (cached) return chapterSpans(cached);
+      try {
+        const r = await api.renderChapter(id, cid);
+        const clean = DOMPurify.sanitize(r.html, CHAPTER_PURIFY);
+        if (peekCache.current.size > 3) peekCache.current.clear();
+        peekCache.current.set(cid, clean);
+        return chapterSpans(clean);
+      } catch {
+        return null;
+      }
+    },
+    [id],
+  );
+
+  /** The session's write into the one reading record. `cid` may be a chapter
+   *  the page has not opened yet: the voice crossed the boundary while the
+   *  screen was off, and the position belongs to where it is now. */
+  const writeListenProgress = useCallback(
+    (cid: string, off: number, why: string) => {
+      voicePosRef.current = { cid, off };
+      readerLog('debug', '保存进度', { why, cid: shortId(cid), off, from: 'listen' });
+      api
+        .saveProgress(id, cid, off, cid === currentRef.current ? pageCountLive.current : 1)
+        .catch(() => {});
+    },
+    [id],
+  );
+
+  /* ---- 听书: the session ---- */
+  // Everything the voice needs from this page arrives here, once: the chapter it
+  // is reading, the geometry that turns a sentence into a page, and the
+  // neighbour to read into at a boundary. The hook owns the queue and the three
+  // engines; this page owns the book. The two names that are *not* passed in are
+  // the two it calls back through — `openChapter` and `setPageIndex` — because
+  // moving a page is this page's job, not the voice's (ADR-45's line, kept).
+  const listenSession = useListenSession({
+    html: safeHtml,
+    // The chapter the html in hand belongs to, not the one selected: `current`
+    // moves the moment a chapter is asked for, and the document only arrives a
+    // fetch later. Passing the selected id here would tell the session that the
+    // chapter it can see is the one it cannot yet — and it would then file the
+    // old chapter's sentences under the new chapter's id.
+    chapterId: htmlChapterRef.current ?? current ?? '',
+    chapterAfter,
+    loadSpans: loadSpanList,
+    onProgress: writeListenProgress,
+    contentRef,
+    stageRef,
+    mainRef,
+    mode,
+    pageIndex,
+    setPageIndex,
+    pageIndexForOffset,
+    offsetForPage,
+    offsetAtViewportTop,
+    openChapter,
+    next,
+    prev,
+    chapterTitle: chapters.find((c) => c.id === current)?.title || '',
+    fontSize,
+    fontEpoch,
+    theme,
+  });
+  const {
+    listen,
+    listenMarks,
+    listenSheet,
+    setListenSheet,
+    following,
+    edgeVoices,
+    listenRate,
+    listenEngine,
+    listenVoice,
+    spansRef,
+    nowPlayingRef,
+    startListen,
+    stopListen,
+    toggleListen,
+    jumpListen,
+    pauseFollow,
+    resumeFollow,
+    listenVoiceLabel,
+    changeListenRate,
+    setListenRateTo,
+    switchListenEngine,
+    switchListenVoice,
+    recentScrollWasOurs,
+    noteOwnScroll,
+  } = listenSession;
+
+  // Once the session is over the page owns the position again, with whatever
+  // the reader is looking at.
   useEffect(() => {
-    setTtsSink((e) => listenHandlerRef.current(e));
-    // The media notification's buttons come back through this channel.
-    setListenCommandHandler((c) => listenCmdRef.current(c));
-    // The engines' own timing goes to the on-device log: after a week of real
-    // listening it is the record a tuning decision is made from.
-    setTtsLogger((level, msg, detail) => ttsLog(level, msg, detail));
-    // The online voice is fetched one sentence at a time and handed back as a
-    // data URL: an <audio> element plays it with no CORS and no second server.
-    setOnlineFetcher(async (text, voice, rate) => {
-      const b64 = await api.ttsEdge(text, voice, rate);
-      return `data:audio/mpeg;base64,${b64}`;
-    });
-    return () => {
-      setTtsSink(null);
-      setListenCommandHandler(null);
-      setTtsLogger(null);
-      setOnlineFetcher(null);
-      clearListenEngine();
-      // Leaving the reader ends the session, so the widget goes with it.
-      publishNowPlaying(INACTIVE_NOW_PLAYING);
-      nowPlayingRef.current = JSON.stringify(INACTIVE_NOW_PLAYING);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!listen) voicePosRef.current = null;
+  }, [listen]);
 
-  // What the phone's media notification shows lives below, next to
-  // `currentChapter`: the widget's title *is* the chapter, and a TDZ reference
-  // is not worth the shrug.
-
-  // A new chapter means a new span list. Reading continues from its beginning —
-  // that is also how an automatic chapter turn hands over to the next chapter
-  // without the engine ever going quiet for long.
+  // Starting 听书 hands the bottom of the screen over to the player. The tab row
+  // is what the reader just used, and leaving it up stacks two bars for one
+  // control — the player sits 158 px higher only to clear a row that is not
+  // doing anything. Closing the chrome here rather than in the tap handler
+  // covers every way in (the tab, the AI sheet, the listen sheet) with one rule.
+  // It used to be a handover rather than a lock ("a tap still brings it back");
+  // while listening it is a lock, because the tap no longer opens anything.
+  const listening = !!listen;
   useEffect(() => {
-    const L = listenRef.current;
-    if (!L) return;
-    const spans = chapterSpans(safeHtml);
-    if (spans.length === 0) return;
-    spansRef.current = spans;
-    pushedRef.current = 0;
-    // A new chapter is a new place: the reader's detour, if there was one, is
-    // over and the page follows the voice again.
-    followRef.current = true;
-    setFollowing(true);
-    const s = { ...L, index: 0 };
-    listenRef.current = s;
-    setListen(s);
-    pumpListen(0);
-    showListenSpan(0);
-    ttsLog('debug', '换章朗读', `${spans.length} 句`);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [safeHtml]);
-
-  // The band is geometry, so it has to be re-measured whenever the page it was
-  // measured on changed underneath it.
-  useEffect(() => {
-    const L = listenRef.current;
-    // Not while the reader is away: a page turn of theirs must not bring a band
-    // back for a sentence they are not looking at.
-    if (!L || !followRef.current) return;
-    const span = spansRef.current[L.index];
-    if (!span) return;
-    const raf = window.requestAnimationFrame(() => {
-      // Re-checked inside the frame: closing the bar between the effect and the
-      // frame must not resurrect the band.
-      if (listenRef.current && followRef.current) paintListen(span);
-    });
-    return () => window.cancelAnimationFrame(raf);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageIndex, mode, fontSize, fontEpoch, theme]);
-
-  // The online voice list is needed by the settings sheet — and by the bar,
-  // which names the voice it is using. Not fetched on a reading session that
-  // never listens.
-  const needsVoices = listenSheet || listen?.engine === 'online';
-  useEffect(() => {
-    if (!needsVoices || edgeVoices.length > 0) return;
-    api
-      .edgeVoices()
-      // A backend that answers null (older build, failed call) must not take
-      // the reader down with it: the list is a picker, not a dependency.
-      .then((list) => setEdgeVoices(Array.isArray(list) ? list : []))
-      .catch(() => {});
-  }, [needsVoices, edgeVoices.length]);
+    if (listening) setChromeOpen(false);
+  }, [listening]);
+  // Back closes the mode before it closes the book. 听书 is a mode the reader
+  // turned on, and on Android a hardware back closes the newest layer — so the
+  // first press ends the session and puts the normal reader back, and only the
+  // next one leaves the book. Without this the first press left the book with
+  // the voice still talking in a page that no longer exists.
+  useBackClose(listening, stopListen);
 
   /* ---- the neighbouring chapter's page, laid out before it is needed ---- */
   // A chapter turn only slides if there is a page to slide in, and that page has
@@ -2616,7 +1778,7 @@ export default function Reader() {
     }
     if (peek?.cid === want.cid && peek.side === want.side) return;
     // Nothing to drag when nothing may move.
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    if (prefersReducedMotion()) return;
     let dead = false;
     const show = (html: string) => {
       if (!dead) setPeek({ cid: want.cid, side: want.side, html });
@@ -2705,70 +1867,88 @@ export default function Reader() {
   const currentChapter = current ? (chapters.find((c) => c.id === current) ?? null) : null;
   const activeDoc = currentChapter?.href ?? null;
 
-  /* The media notification's contents. Published only when the widget would
-     actually look different: the session object is rebuilt on every sentence,
-     and one notification per sentence would be several hundred pointless
-     updates in a single chapter. */
-  useEffect(() => {
-    const np: NowPlaying = listen
-      ? {
-          active: true,
-          playing: listen.playing,
-          // The chapter is what the reader is following; the book goes under it.
-          title: currentChapter?.title || book?.title || '',
-          artist: book?.title || '',
-          canPrev: listen.index > 0 || !!prev,
-          canNext: listen.index < spansRef.current.length - 1 || !!next,
-        }
-      : INACTIVE_NOW_PLAYING;
-    const json = JSON.stringify(np);
-    if (json === nowPlayingRef.current) return;
-    nowPlayingRef.current = json;
-    publishNowPlaying(np);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listen, currentChapter, book, prev, next]);
+  /* ---- which section of the document the page is in ---- */
+  // The book's names live on the nav, and one nav may name several sections
+  // inside a single document: 邓小平时代's 第15章 and 第16章 both live in
+  // index_split_009, at #filepos1406264 and #filepos1500047. The reader's
+  // addressable unit is the document (progress stores a document id plus a
+  // character offset — the shape of a CFI, not of a chapter), so the top bar
+  // said 第15章 over 第16章's page and 下一章 stepped documents, opening 第17章
+  // and skipping a chapter the file happened to contain.
+  //
+  // The table below is the bridge: every nav anchor of this document with the
+  // character offset it stands at. Built once per rendered document, because a
+  // character offset survives font size, rotation and the keyboard — the same
+  // reason progress is stored that way.
+  const [sections, setSections] = useState<SectionTable>(NO_SECTIONS);
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
+  const titleByHref = useMemo(() => {
+    const m = new Map<string, string>();
+    const walk = (es: TocEntry[]) => {
+      for (const e of es) {
+        if (e.href && e.title && !m.has(e.href)) m.set(e.href, e.title);
+        if (e.children?.length) walk(e.children);
+      }
+    };
+    walk(toc);
+    return m;
+  }, [toc]);
+  useLayoutEffect(() => {
+    const root = contentRef.current;
+    const doc = activeDoc ?? '';
+    // `htmlChapterRef` is the document the html in the DOM belongs to, and it
+    // only moves when the fetch lands. Without this check a chapter change
+    // would measure the *previous* chapter's nodes and file their offsets
+    // under the new one.
+    if (!root || !doc || !safeHtml || htmlChapterRef.current !== current) {
+      setSections(NO_SECTIONS);
+      return;
+    }
+    const rows: SectionRow[] = [];
+    for (const href of hrefsInDoc(toc, doc)) {
+      const el = anchorElement(root, anchorIdOf(href));
+      // An entry whose anchor the sanitizer dropped, or one that names the
+      // document itself without a fragment, has no place on the page: it can
+      // neither name a page nor be stepped to. Skipping it leaves the previous
+      // section standing as the name of those pages.
+      if (!el) continue;
+      rows.push({ href, title: titleByHref.get(href) ?? '', offset: anchorOffset(root, el) });
+    }
+    rows.sort((a, b) => a.offset - b.offset);
+    setSections({ doc: current ?? doc, html: safeHtml, rows });
+  }, [current, activeDoc, safeHtml, toc, titleByHref]);
+  // Rows measured against the previous document would name the wrong page:
+  // until this render's html has been measured there are none, and the reader
+  // falls back to the chapter's own title.
+  const sectionRows =
+    sections.html === safeHtml && sections.doc === (current ?? '') ? sections.rows : EMPTY_ROWS;
 
-  // Which section the reader is inside. A nav can name several sections inside
-  // one document — 邓小平时代's 第6章 and 第7章 both live in split_004 — so
-  // matching rows by document lit both of them, which is what made a chapter
-  // look duplicated. The section is the last entry of this document whose
-  // anchor has already passed the bottom edge of what is on screen, measured as
-  // a character offset so it means the same thing in both reading modes. Until
-  // it has been measured the first entry of the document stands in, so exactly
-  // one row is ever highlighted.
+  // The section whose anchor has already passed the bottom edge of what is on
+  // screen, measured as a character offset so it means the same thing in both
+  // reading modes. Matching rows by document instead lit 第15章 and 第16章 at
+  // once, which is what made a chapter look duplicated.
   const [activeSection, setActiveSection] = useState<string | null>(null);
-  // A list has to be on screen for its highlight to matter: the paged reader's
-  // drawer and dock, or the scroll reader's aside — which CSS replaces with the
-  // drawer below 980px.
-  const [wideLayout, setWideLayout] = useState(() => !window.matchMedia(NARROW_QUERY).matches);
+  const activeSectionRef = useRef<string | null>(null);
+  activeSectionRef.current = activeSection;
   useEffect(() => {
-    const mq = window.matchMedia(NARROW_QUERY);
-    const onChange = () => setWideLayout(!mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-  const tocVisible = tocOpen || tocDocked || (mode === 'scroll' && wideLayout);
-  useEffect(() => {
-    if (!navView || !tocVisible || !activeDoc) {
+    if (!activeDoc) {
       setActiveSection(null);
       return;
     }
-    const hrefs = hrefsInDoc(toc, activeDoc);
-    if (hrefs.length <= 1) {
-      setActiveSection(hrefs[0] ?? null);
+    if (sectionRows.length <= 1) {
+      setActiveSection(sectionRows[0]?.href ?? null);
       return;
     }
-    const root = contentRef.current;
-    if (!root) {
-      setActiveSection(hrefs[0]);
-      return;
-    }
+    // Not laid out yet. Naming from an empty offset map would point at the last
+    // section of the document; `pageCount` re-runs this the moment the measure
+    // pass lands.
+    if (mode === 'paged' && offsetMapRef.current.length === 0) return;
     const pick = () => {
       const pos = mode === 'paged' ? offsetAfterLastPage() : offsetAtViewportY(true);
-      let best = hrefs[0];
-      for (const href of hrefs) {
-        const el = anchorElement(root, anchorIdOf(href));
-        if (el && anchorOffset(root, el) <= pos) best = href;
+      let best = sectionRows[0].href;
+      for (const r of sectionRows) {
+        if (r.offset <= pos) best = r.href;
       }
       setActiveSection(best);
     };
@@ -2797,7 +1977,44 @@ export default function Reader() {
     // `html` and `pageCount` stand in for "the chapter was laid out": the first
     // render after a chapter change has no offset map yet, and measuring twice
     // is cheaper than a highlight that never catches up.
-  }, [navView, tocVisible, activeDoc, toc, mode, pageIndex, pageCount, html]);
+  }, [activeDoc, sectionRows, mode, pageIndex, pageCount, html]);
+
+  // The section on screen decides three things at once — the title, how far a
+  // chapter step goes, and whether that step exists at all — so all three read
+  // the same index and cannot disagree.
+  const sectionIndex = activeSection ? sectionRows.findIndex((r) => r.href === activeSection) : -1;
+  const sectionStep = (dir: 1 | -1) =>
+    sectionIndex >= 0 ? (sectionRows[sectionIndex + dir] ?? null) : null;
+  const prevTarget = sectionStep(-1) ?? prev;
+  const nextTarget = sectionStep(1) ?? next;
+  const displayTitle =
+    (activeSection ? titleByHref.get(activeSection) : '') ||
+    currentChapter?.title ||
+    book?.title ||
+    '';
+
+  /* The media notification's contents. Published only when the widget would
+     actually look different: the session object is rebuilt on every sentence,
+     and one notification per sentence would be several hundred pointless
+     updates in a single chapter. */
+  useEffect(() => {
+    const np: NowPlaying = listen
+      ? {
+          active: true,
+          playing: listen.playing,
+          // The chapter is what the reader is following; the book goes under it.
+          title: displayTitle,
+          artist: book?.title || '',
+          canPrev: listen.index > 0 || !!prevTarget,
+          canNext: listen.index < spansRef.current.length - 1 || !!nextTarget,
+        }
+      : INACTIVE_NOW_PLAYING;
+    const json = JSON.stringify(np);
+    if (json === nowPlayingRef.current) return;
+    nowPlayingRef.current = json;
+    publishNowPlaying(np);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listen, displayTitle, book, prevTarget, nextTarget]);
 
   const activeSet = useMemo(() => {
     if (!navView || !activeDoc) return new Set<string>();
@@ -2805,6 +2022,23 @@ export default function Reader() {
     const one = activeSection && hrefs.includes(activeSection) ? activeSection : hrefs[0];
     return new Set(one ? [one] : []);
   }, [navView, toc, activeDoc, activeSection]);
+
+  // Whatever the reader folds by hand, the chapter he is in stays reachable
+  // without unfolding anything: its ancestors open when it changes. That is
+  // also the one moment a hand-folded group should open again — he just asked
+  // to go in there. The first fold is seeded where the outline lands (see the
+  // load effect); 定位 (locateCurrent) stays for folding the path by hand.
+  useEffect(() => {
+    if (!activeDoc) return;
+    const path = findTocPath(toc, docKey(activeDoc));
+    if (!path.length) return;
+    setTocCollapsed((prev) => {
+      if (!path.some((k) => prev.has(k))) return prev;
+      const n = new Set(prev);
+      for (const k of path) n.delete(k);
+      return n;
+    });
+  }, [toc, activeDoc]);
 
   // Expand every ancestor group of the current chapter and (after render) scroll
   // the active node into view. If no TOC surface is showing, open the drawer.
@@ -2874,14 +2108,99 @@ export default function Reader() {
   /** A click in the outline: open the chapter the entry belongs to, then move
    *  to the section it names. Most nav entries point inside their document
    *  (`…html#filepos330338`) — the chapter is only the container. */
-  function pickToc(cid: string, href?: string) {
+  function pickToc(cid: string, href?: string, why = '目录') {
     if (previewRef.current) return;
     anchorJumpRef.current = null;
     const anchor = href ? anchorIdOf(href) : '';
+    // The jump the reader made: which document it came from, which one it aims
+    // at, and the anchor inside it. 邓小平时代's "jumped to 第16章 but came back
+    // to 第15章" had no record of this step at all, which left two readings of
+    // the same report indistinguishable (ADR-59).
+    readerLog('info', `${why}跳转`, {
+      from: shortId(currentRef.current),
+      to: shortId(cid),
+      anchor,
+      page: pageIndex,
+      pages: pageCount,
+    });
     openChapter(cid, { type: 'first' });
-    if (anchor) anchorJumpRef.current = { cid, anchor };
+    if (anchor) {
+      anchorJumpRef.current = { cid, anchor };
+      setAnchorNonce((n) => n + 1);
+    }
   }
 
+  /** One chapter step, where "chapter" means the section the reader is looking
+   *  at — not the file that happens to hold it.
+   *
+   *  A document may carry several of the book's sections (第15章 and 第16章 in
+   *  one split file), so stepping by document opened 第17章 from the end of
+   *  第15章 and silently skipped a chapter. The step therefore walks the same
+   *  table the title reads, and only at the last section of the document does
+   *  it continue into the neighbouring document.
+   *
+   *  Refs, not closed-over state: this is called from the page-turn machinery,
+   *  the key handler that is registered once per chapter, and the buttons. */
+  function stepChapter(dir: 1 | -1) {
+    if (previewRef.current) return;
+    const cid = currentRef.current;
+    if (!cid) return;
+    const rows = sectionsRef.current.rows;
+    const i = rows.findIndex((r) => r.href === activeSectionRef.current);
+    if (i >= 0) {
+      let j = i + dir;
+      // Two nav entries can share one anchor (a parent and its first child, or
+      // two labels for the same heading). Stepping onto the twin would land on
+      // the page the reader is already on and read as a dead button, so the
+      // walk skips anything at the same offset.
+      while (j >= 0 && j < rows.length && rows[j].offset === rows[i].offset) j += dir;
+      if (j >= 0 && j < rows.length) {
+        pickToc(cid, rows[j].href, dir > 0 ? '下一章' : '上一章');
+        return;
+      }
+    }
+    const neighbour = dir > 0 ? nextRef.current : prevRef.current;
+    readerLog('info', dir > 0 ? '下一章跳转' : '上一章跳转', {
+      from: shortId(cid),
+      to: shortId(neighbour?.id),
+      anchor: '',
+      page: pageIndex,
+      pages: pageCount,
+    });
+    if (neighbour) openChapter(neighbour.id, { type: dir > 0 ? 'first' : 'last' });
+  }
+
+  /** Follow a `<a data-doc-href>` from the chapter body. The backend rewrites
+   *  every link's href into that attribute: a real href would navigate the
+   *  webview out of the app and lose the reader's state, and a data: href is
+   *  stripped by the purifier (so the link silently stopped working). The
+   *  destination is a path from the book root plus an optional fragment.
+   *  Returns true when the tap belonged to a link. */
+  function followDocLink(a: HTMLElement): boolean {
+    const dest = a.dataset.docHref;
+    if (!dest) return false;
+    // Another site cannot be rendered as a chapter, and navigating the webview
+    // to it would throw the reader's state away. Say so instead of doing
+    // nothing, which reads as a broken tap.
+    if (/^[a-z][a-z0-9+.-]*:/i.test(dest) || dest.startsWith('//')) {
+      toast('外部链接无法在应用内打开');
+      return true;
+    }
+    const path = docKey(dest);
+    const anchor = anchorIdOf(dest);
+    let cid: string | null = current;
+    if (path) {
+      cid = chapters.find((c) => docKey(c.href) === path)?.id ?? null;
+    }
+    if (!cid) return false;
+    pickToc(cid, anchor ? `#${anchor}` : undefined);
+    return true;
+  }
+
+  // The width of one spread: what the band travels across during a turn, and
+  // what the clip is sized to. Derived here rather than in the render section
+  // below, because the page-turn hook is registered before that section runs.
+  const viewWidth = pagesPerView * sheetWidth + (pagesPerView - 1) * pageGap;
   const turnStep = Math.max(1, pagesPerView);
   // The last spread starts at the largest page-aligned index that still has
   // content. `pageCount - pagesPerView` would force every spread to be full:
@@ -2939,321 +2258,198 @@ export default function Reader() {
     setTurnFx(null);
   }
 
-  /* ---- a page turn the finger owns ---- */
-  // The keyboard, the wheel and the page-edge clicks keep the fixed-duration
-  // slide above: no finger, nothing to synchronise with. A touch gesture is the
-  // opposite — the page has to be under the thumb at every instant, and where
-  // the turn ends is decided by where the finger lets go.
-  //
-  // Both endings run through the same slide, so a release never "resolves" a
-  // turn the reader has not already been shown: drag a third of the page, let
-  // go, and the page finishes the journey from exactly where it was left.
-  const TURN_SLIDE_MS = 210; // must match .reader-spread.turn-settle in styles.css
-
-  // The page's position during a turn, in px from the spread it belongs to.
-  // Written straight to the element: this runs on every touchmove.
-  //
-  // `cancelSlide` is the take-over case. A running CSS transition keeps winning
-  // over the specified value until it is over — dropping the class that declared
-  // it does not stop it, and neither does writing a new value (Chrome carries on
-  // to the old target). The only way to stop it where it stands is to take the
-  // transition out of the style and force a recalc before the value goes in;
-  // that recalc is never painted, so the jump it causes is not seen.
-  function placeDrag(px: number, cancelSlide = false) {
-    const el = dragLayerRef.current;
-    if (!el) return;
-    if (cancelSlide) {
-      el.style.transition = 'none';
-      void el.offsetWidth;
+  // Routes one tap (touch, after the reader claimed the gesture) to its
+  // meaning. Same division of labour as onStageClick's touch branch, but it
+  // works on raw coordinates: the native click event never fires for a touch
+  // this reader has prevented.
+  function routeTap(x: number, y: number) {
+    if (Date.now() - turnedAtRef.current < 300) return;
+    // One tap, one answer: this is the only place a touch tap is routed, and
+    // the timestamp is how a synthesised click is kept out of it.
+    tapAtRef.current = Date.now();
+    const el = document.elementFromPoint(x, y) as HTMLElement | null;
+    // 听书 turns the page into an output. A tap used to do four things to the
+    // text — open the card, open an annotation, follow a footnote, raise the
+    // chrome — and every one of them is wrong here: the card and the toolbar
+    // cover the paragraph the voice is reading, the chrome covers the whole
+    // page, and a footnote link re-queues the chapter under the reader's feet.
+    // Turning pages is kept (the swipe always was, the tap zone when the reader
+    // switched it on, because that is a page turn and not a menu); everything
+    // else belongs to the bar. Getting out is deliberate: ✕ ends the session,
+    // and the hardware back does the same before it goes on to leave the book.
+    if (listen) {
+      if (tapTurn && mode === 'paged' && !preview) {
+        const dir = tapTurnZoneAt(x);
+        if (dir !== 0) turn(dir);
+      }
+      return;
     }
-    el.style.transform = px === 0 ? '' : `translate3d(${px}px, 0, 0)`;
-  }
-
-  // Where the page is right now. Only read when a new touch catches a page that
-  // is still sliding.
-  function dragLayerX(): number {
-    const el = dragLayerRef.current;
-    if (!el) return 0;
-    const tr = getComputedStyle(el).transform;
-    if (!tr || tr === 'none') return 0;
-    const m = tr.match(/matrix(?:3d)?\(([^)]+)\)/);
-    if (!m) return 0;
-    const v = m[1].split(',').map(Number);
-    return tr.startsWith('matrix3d') ? v[12] : v[4];
-  }
-
-  // The shadow rides the same progress as the page: off the right edge before
-  // the turn, off the left edge after it — so at any point of a drag it sits
-  // where the pulled page's edge is, instead of flying on its own schedule.
-  //
-  // The band's width is measured ONCE per veil: reading offsetWidth here would
-  // force a layout on every touchmove, which is exactly the cost a page turn
-  // must not pay. The veil is keyed per turn, so a new turn re-measures.
-  function placeBand(p: number, dir: 1 | -1) {
-    const band = veilRef.current?.firstElementChild as HTMLElement | null;
-    if (!band) return;
-    const w = viewWidth;
-    const cache = bandGeomRef.current;
-    if (!cache || cache.el !== band || cache.w !== w) {
-      bandGeomRef.current = { el: band, w, bw: band.offsetWidth };
+    // The dictionary card is a floating layer over the text: a tap outside it
+    // dismisses it, a tap inside it belongs to the card (its buttons get real
+    // clicks; blank spots must neither look up the text beneath nor toggle the
+    // chrome).
+    if (lookupCard) {
+      if (!el?.closest('.dict-card')) setLookupCard(null);
+      return;
     }
-    const bw = bandGeomRef.current!.bw;
-    const travel = w + bw;
-    band.style.transform = `translate3d(${dir > 0 ? w - p * travel : p * travel - bw}px, 0, 0)`;
-  }
-
-  // The neighbour's page rides the same offset as the page leaving: one spread
-  // away at rest, home at a full stride. `px` is the live page's offset, so the
-  // two move as one gesture.
-  function placePeek(px: number, dir: 1 | -1) {
-    const el = peekRef.current;
-    if (!el) return;
-    const { stride } = turnGeomRef.current;
-    el.style.transform = `translate3d(${(dir > 0 ? stride : -stride) + px}px, 0, 0)`;
-  }
-
-  function dragAvailable(dir: 1 | -1) {
-    const { step, max } = turnGeomRef.current;
-    return dir > 0 ? pageIndex + step <= max : pageIndex - step >= 0;
-  }
-
-  // Is there a page to turn to past this chapter's edge? Only when the
-  // neighbour's page is already laid out in the peek: without it there would be
-  // nothing to drag in, and the cross-fade covers the load instead.
-  function chapterReachable(dir: 1 | -1) {
-    if (mode !== 'paged' || previewRef.current) return false;
-    const p = peekLive.current;
-    if (peekHandoffRef.current || !p || p.side !== dir) return false;
-    return dir > 0 ? !!next : !!prev;
-  }
-
-  // Returns whether the page took the gesture. A chapter edge takes it too, as
-  // long as the neighbour's page is ready: the peek is positioned exactly one
-  // spread away, so the same drag brings it in.
-  function beginDragTurn(dx: number): boolean {
-    if (previewRef.current) return false;
-    if (peekHandoffRef.current) return false;
-    // A chapter turn is a one-way journey with the next chapter loading behind
-    // the peek; there is nothing to catch and re-aim, so it refuses a new grip.
-    if (dragTurnRef.current?.kind === 'chapter') return false;
-    // Reduced motion is a request for no moving pictures, and a page sliding
-    // under the thumb is exactly that.
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false;
-    // A fast reader flicks again before the last page has finished sliding. The
-    // new touch catches the page where it is and drags on from there, instead
-    // of fighting the slide or waiting it out.
-    const carried = dragTurnRef.current?.settling ? dragLayerX() : 0;
-    const px = carried + dx;
-    const dir: 1 | -1 = px < 0 ? 1 : -1;
-    const kind: 'page' | 'chapter' = dragAvailable(dir) ? 'page' : 'chapter';
-    if (kind === 'chapter' && !chapterReachable(dir)) return false;
-    if (carried) {
-      window.clearTimeout(dragEndTimer.current);
-      dragTurnRef.current!.settling = false;
-      dragTurnRef.current!.commit = false;
-      // Pin the page where it was caught, before the class change reaches React.
-      placeDrag(carried, true);
+    // A tap on a highlight opens its annotation popover — the mark check the
+    // click path used to do, re-expressed as a hit test.
+    const mark = el?.closest('mark.hl') as HTMLElement | null;
+    if (mark && mark.dataset.annId && mark.dataset.annId !== ANCHOR_ID) {
+      const ann = annotations.find((a) => a.id === mark.dataset.annId);
+      if (ann) {
+        const r = mark.getBoundingClientRect();
+        setNoteDraft(ann.note);
+        setPopover({ x: r.left + r.width / 2, y: r.bottom + 8, ann });
+      }
+      return;
     }
-    dragTurnRef.current = { dir, px, origin: carried, commit: false, settling: false, kind };
-    setTurnDrag({ dir, phase: 'follow' });
-    followDrag(dx);
-    return true;
-  }
-
-  // 1:1 with the finger, but never past the neighbouring spread: the strip
-  // holds the whole chapter, so beyond that it would show the end of the paper
-  // rather than more book. There it stiffens instead.
-  function followDrag(dx: number) {
-    const d = dragTurnRef.current;
-    if (!d) return;
-    const stride = turnGeomRef.current.stride || 1;
-    // Measured from where this finger started, which is the page's own position
-    // on a fresh drag and wherever it was caught on one that interrupts a slide.
-    let px = d.origin + dx;
-    // The reader drags a page back and forth before deciding, so the direction
-    // is whatever side of the spread the finger is on now.
-    const want: 1 | -1 = px < 0 ? 1 : -1;
-    if (want !== d.dir) {
-      // A chapter turn has only its one neighbour waiting behind the spread, so
-      // it cannot reverse into that chapter. It can, however, hand the gesture
-      // back to the strip: the finger changed its mind and is now pulling a page
-      // of this chapter, and the neighbour's page simply goes home.
-      if (!dragAvailable(want)) {
-        d.px = 0;
-        placeDrag(0);
-        placeBand(0, d.dir);
-        if (d.kind === 'chapter') placePeek(0, d.dir);
+    // A footnote or cross-chapter link, above the page-turn zones: the link is
+    // a specific target the author put there, the zone is a strip the reader
+    // switched on, and a footnote number often sits inside that strip. Above
+    // the word lookup for the same reason — a link's text is words too.
+    const link = el?.closest('a[data-doc-href]') as HTMLElement | null;
+    if (link && followDocLink(link)) return;
+    // 点两侧翻页, when the switch is on. Deliberately ABOVE the word lookup:
+    // the strip is a fifth of a page wide, so text lives inside it, and a lookup
+    // that won this race would leave the switch answering only on the blank
+    // outer margin — the 22px ADR-43 measured, which nobody hits on purpose.
+    // The cost is the one ADR-43 named, now a choice the reader makes by turning
+    // this on: a tap on a word inside the strip turns the page. A press still
+    // selects it, and selection is how this reader reads a word anyway.
+    //
+    // Paged mode only. In scroll mode there is no next page to turn towards and
+    // `turn()` would carry the reader into the next chapter, which is not what
+    // a tap on a margin means.
+    if (tapTurn && mode === 'paged' && !preview) {
+      const dir = tapTurnZoneAt(x);
+      if (dir !== 0) {
+        turn(dir);
         return;
       }
-      if (d.kind === 'chapter') {
-        placePeek(0, d.dir);
-        d.kind = 'page';
-      }
-      d.dir = want;
     }
-    const mag = Math.abs(px);
-    px = mag <= stride ? mag : stride + (mag - stride) * 0.12;
-    d.px = -want * px;
-    placeDrag(d.px);
-    placeBand(Math.min(1, px / stride), d.dir);
-    if (d.kind === 'chapter') placePeek(d.px, d.dir);
+    if (scheduleWordLookup(x, y)) return;
+    // The one rule the two modes do not share, and deliberately so. Paged mode
+    // has no scrolling, so a tap is always aimed and any tap may open the
+    // chrome. In scroll mode a tap is often the tail of a scroll, and a menu
+    // appearing over the paragraph you were reading reads as a bug — so only
+    // the middle third answers. Everything above (card, mark, word) is the same
+    // in both, which is why there is one router and not one per mode.
+    if (mode === 'scroll') {
+      const ratio = x / Math.max(1, window.innerWidth);
+      if (!(ratio > 1 / 3 && ratio < 2 / 3)) return;
+    }
+    // Taps never turn pages on touch — a page turn is a horizontal swipe.
+    // Everything that is not a word lookup toggles the chrome, which is also
+    // how the edge menus come and go.
+    setChromeOpen((o) => !o);
   }
+  const routeTapRef = useRef(routeTap);
+  routeTapRef.current = routeTap;
 
-  // Let go. A flick counts even when it barely moved the page — the gesture
-  // said "next" — and a slow drag has to be carried the distance the reader's
-  // 翻页灵敏度 setting asks for (标准 = a third of the spread, the value this
-  // reader has always used).
-  // `interrupted` is the system taking the gesture back: nobody let go, so
-  // nothing was decided, and the page returns whatever it had travelled.
-  function releaseDragTurn(flick: number, interrupted = false) {
-    const d = dragTurnRef.current;
-    if (!d) return;
-    // Already decided: a settle in flight is not re-judged by a later touch,
-    // and a chapter turn is waiting for its chapter, not for another verdict.
-    if (d.settling) return;
-    const dist = Math.abs(d.px);
-    const { far, flickFloor } = turnThresholds(turnSensRef.current, turnGeomRef.current.stride);
-    d.commit = !interrupted && (dist >= far || (flick * d.dir < -0.5 && dist > flickFloor));
-    // The card points at a word on the page being left behind. It goes when the
-    // page is known to be going — not at touchstart, where unmounting the
-    // element under the finger makes the browser cancel the gesture — and not
-    // when the page is only being pulled at and let go again.
-    if (d.commit) {
+  /* ---- the turn the finger owns ---- */
+  // Everything below the tap router is a hook: the gesture, the drag it owns,
+  // the ribbon it pulls out of the page and the release that decides between
+  // going on and going back. What stays here is what a gesture MEANS in this
+  // book — which tap is a lookup, which chapter comes next, what a selection
+  // is to the notebook. The two change for different reasons.
+  const pageTurns = usePageTurns({
+    mode,
+    hostRef: readerRef,
+    peekRef,
+    dragLayerRef,
+    veilRef,
+    tagWrapRef,
+    tagRef,
+    chapterKey: current,
+    pageIndex,
+    setPageIndex,
+    turnStep,
+    maxPageIndex,
+    viewWidth,
+    turnDrag,
+    setTurnDrag,
+    turnGeomRef,
+    peekHandoffRef,
+    preview: !!preview,
+    peekLive,
+    next,
+    prev,
+    nextRef,
+    prevRef,
+    turnSensRef,
+    turnedAtRef,
+    bookmarkToggleRef,
+    dropDragRef,
+    onTap: (x, y) => routeTapRef.current(x, y),
+    cancelLookup: cancelWordLookup,
+    dropLookup: () => {
       cancelWordLookup();
       setLookupCard(null);
-    }
-    d.settling = true;
-    setTurnDrag({ dir: d.dir, phase: 'settle' });
-    window.clearTimeout(dragEndTimer.current);
-    // Only a stalled main thread reaches this: the slide's own transitionend
-    // normally ends the turn first.
-    dragEndTimer.current = window.setTimeout(finishDragTurn, TURN_SLIDE_MS + 240);
+    },
+    onTurnCommit: pauseFollow,
+    onClearSelection: () => {
+      if (sel) clearSelectionUI();
+    },
+    onDismiss: () => {
+      setSel(null);
+      setPopover(null);
+      setChromeOpen(false);
+    },
+    onSlide: slideTurn,
+    onDissolve: startTurn,
+    onOpenChapter: openChapter,
+    onChapterStalled: () => {
+      // A chapter turn's chapter never arrived (usePageTurns' watchdog has
+      // already put the drag layer and the peek back). `current` had already
+      // moved to the chapter that did not load, so the title, the outline and
+      // the page counter would describe a page that is not on screen: return
+      // them to the text that is, drop the intent it will never consume, and
+      // let the next drag try the turn again.
+      setPeek(null);
+      pageIntentRef.current = null;
+      const here = htmlChapterRef.current;
+      if (here && currentRef.current !== here) setCurrent(here);
+      scheduleMeasure();
+    },
+    onSelectWord: selectWord,
+    onSelectionStart: releaseSelection,
+    // 听书: a hold has nothing to select. A selection here paints over the
+    // sentence being read and its toolbar floats over the bar; returning no hit
+    // also keeps the long press from arming, so it ends as a tap that the router
+    // already refuses to turn into anything.
+    hitWord: (x, y, allowCJK) => (listen ? null : wordHitAt(x, y, allowCJK)),
+  });
+  const { turn } = pageTurns;
+
+  /* ---- the two ends of a selection ---- */
+  // A new press on the page ends the previous word selection. Dragging a handle
+  // or tapping the toolbar is exempt: the gesture's own ignore list keeps those
+  // from ever reaching here.
+  function releaseSelection() {
+    selLockRef.current = false;
+    contentRef.current?.classList.remove('allow-sel');
+    const s = window.getSelection();
+    if (s && !s.isCollapsed) s.removeAllRanges();
   }
 
-  function finishDragTurn() {
-    window.clearTimeout(dragEndTimer.current);
-    const d = dragTurnRef.current;
-    // A committed swipe is the reader turning the page themselves: from here
-    // the page is theirs and 听书 must stop paging it back. (A drag that was
-    // pulled back and abandoned is not a turn and changes nothing.)
-    if (d?.commit) pauseFollow();
-    if (d?.commit && d.kind === 'chapter') {
-      const target = d.dir > 0 ? next : prev;
-      if (target) {
-        // Everything stays exactly where the slide left it: the peek covers the
-        // page while the chapter loads, and measureAndLayout drops the offset in
-        // one frame once the new page is painted underneath (see the handoff).
-        peekHandoffRef.current = true;
-        openChapter(target.id, { type: d.dir > 0 ? 'first' : 'last' });
-        return;
-      }
-    }
-    dragTurnRef.current = null;
-    if (d?.commit) {
-      // The strip's base moves to the page the slide ended on, and the drag
-      // offset is dropped in the same commit — see the layout effect below.
-      const { step, max } = turnGeomRef.current;
-      setPageIndex((p) => Math.max(0, Math.min(max, p + d.dir * step)));
-    } else {
-      placeDrag(0);
-    }
-    setTurnDrag(null);
-  }
-
-  // The release target is written after React has put the settling class on the
-  // element: the transition must exist before the value it has to animate.
-  // During the drag this only places the band — and re-anchors a page that a
-  // new touch has just caught, in the same frame the transition comes off, so
-  // it stops where it was instead of snapping to the value it was heading for.
-  useLayoutEffect(() => {
-    const d = dragTurnRef.current;
-    if (!turnDrag || !d) return;
-    const stride = turnGeomRef.current.stride || 1;
-    if (turnDrag.phase === 'settle') {
-      // A page that was caught by hand has an inline `transition: none` on it
-      // from the take-over; this is where it goes back to the stylesheet's.
-      const el = dragLayerRef.current;
-      if (el) el.style.transition = '';
-      placeDrag(d.commit ? -d.dir * stride : 0);
-      placeBand(d.commit ? 1 : 0, d.dir);
-      if (d.kind === 'chapter') placePeek(d.commit ? -d.dir * stride : 0, d.dir);
-    } else {
-      placeDrag(d.px);
-      placeBand(Math.min(1, Math.abs(d.px) / stride), d.dir);
-      if (d.kind === 'chapter') placePeek(d.px, d.dir);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [turnDrag]);
-
-  // A committed turn: the base has just moved to the new page, so the offset
-  // goes now — one frame later and the same page would be shown twice.
-  useLayoutEffect(() => {
-    if (dragTurnRef.current) return;
-    placeDrag(0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageIndex]);
-
-  // A chapter turn with no finger on it — the keyboard, the wheel, a click on
-  // the page edge — plays the same slide as a gesture one whenever the
-  // neighbour's page is already laid out. Two frames, for the same reason a
-  // release needs them: the band has to be put at its start without a
-  // transition before the transition may carry it across.
-  function slideChapterTurn(dir: 1 | -1): boolean {
-    if (!chapterReachable(dir)) return false;
-    dragTurnRef.current = {
-      dir,
-      px: 0,
-      origin: 0,
-      commit: true,
-      settling: true,
-      kind: 'chapter',
-    };
-    setTurnDrag({ dir, phase: 'follow' });
-    requestAnimationFrame(() => {
-      const d = dragTurnRef.current;
-      if (!d || d.kind !== 'chapter') return;
-      setTurnDrag({ dir, phase: 'settle' });
-      window.clearTimeout(dragEndTimer.current);
-      // Only a stalled main thread reaches this; the drag layer's own
-      // transitionend normally ends the slide first.
-      dragEndTimer.current = window.setTimeout(finishDragTurn, TURN_SLIDE_MS + 240);
-    });
-    return true;
-  }
-
-  function turn(delta: number) {
-    // Preview visits do not turn pages: the position must stay on the anchor,
-    // and every save guard aside, drifting would break the "temporary look"
-    // model. Use the banner's two exits to leave the mode.
-    if (previewRef.current) return;
-    // A chapter turn is already in flight, with its chapter loading behind the
-    // peek: another turn would have nowhere to land.
-    if (peekHandoffRef.current) return;
-    // A deliberate turn while the book is being read aloud: the page is the
-    // reader's from here, and 听书 keeps reading without taking it back. This
-    // is what made a swipe look broken — the next sentence start paged the
-    // reader to the voice a second later, so the turn appeared not to happen.
-    pauseFollow();
-    // The card points at a word on the page being left behind.
-    cancelWordLookup();
+  // A hold that landed on a word. The selection is the reader's to own, not the
+  // gesture's: it outlives the touch that made it, and the handles under it
+  // belong to the selection toolbar.
+  //
+  // Blink refuses selections inside user-select:none subtrees, so the flag goes
+  // on for the selection's whole lifetime — until the next touchstart, above.
+  function selectWord(range: Range) {
     setLookupCard(null);
-    if (sel) clearSelectionUI();
-    const step = turnStep;
-    if (delta > 0) {
-      if (pageIndex + step <= maxPageIndex) {
-        slideTurn(1);
-        setPageIndex(pageIndex + step);
-      } else if (next) {
-        if (!slideChapterTurn(1)) startTurn(() => openChapter(next.id, { type: 'first' }));
-      }
-    } else {
-      if (pageIndex - step >= 0) {
-        slideTurn(-1);
-        setPageIndex(pageIndex - step);
-      } else if (prev) {
-        if (!slideChapterTurn(-1)) startTurn(() => openChapter(prev.id, { type: 'last' }));
-      }
+    contentRef.current?.classList.add('allow-sel');
+    selLockRef.current = true;
+    selRangeRef.current = range;
+    const s = window.getSelection();
+    if (s) {
+      s.removeAllRanges();
+      s.addRange(range);
     }
+    applySelRange(range);
   }
 
   /* keep the current view inside the book when switching 1<->2 page mode */
@@ -3262,34 +2458,51 @@ export default function Reader() {
     if (pageIndex > maxPageIndex) setPageIndex(maxPageIndex);
   }, [mode, pageCount, pagesPerView]);
 
-  // Which page-turn zone a viewport x sits in: -1 the covered pages to the left
-  // of the book, 0 the page itself, 1 the covered pages to the right.
+  // Which edge zone a viewport x sits in — -1 the covered pages to the left of
+  // the book, 0 the page itself, 1 the covered pages to the right — for a strip
+  // `band` wide measured from the book's own edge.
   //
   // The zones are measured from the BOOK, not from the window: on a wide screen
   // all the empty space flanking the book still turns pages, and on any screen
   // the book's own outer margin does too — that margin is the "stack of paper"
-  // the reader aims at. A proportional share of the window (18% each side) used
-  // to turn pages from inside the text column on small windows, which is where
-  // words are.
-  function turnZoneAt(clientX: number): -1 | 0 | 1 {
+  // the reader aims at. A proportional share of the window used to turn pages
+  // from inside the text column on small windows, which is where words are.
+  function edgeZoneAt(clientX: number, band: number): -1 | 0 | 1 {
     const spread = spreadRef.current;
     if (!spread) return 0;
     const r = spread.getBoundingClientRect();
     if (r.width <= 0) return 0;
-    // On touch the margin is only ~22px, so the band must stay well inside it —
-    // otherwise tapping the first character of a line turns the page instead of
-    // opening the dictionary card, which is the more common intent by far.
-    const band = touchPrimary ? 14 : Math.min(marginPx, 26);
     if (clientX < r.left + band) return -1;
     if (clientX > r.right - band) return 1;
     return 0;
   }
 
+  // The paper's own margin: desktop clicks and the drag-to-turn gesture.
+  function turnZoneAt(clientX: number): -1 | 0 | 1 {
+    // On touch the margin is only ~22px, so the band must stay well inside it —
+    // otherwise tapping the first character of a line turns the page instead of
+    // opening the dictionary card, which is the more common intent by far.
+    return edgeZoneAt(clientX, touchPrimary ? 14 : Math.min(marginPx, 26));
+  }
+
+  // The strip 点两侧翻页 answers in: a share of ONE page on each side. Larger
+  // than `turnZoneAt`'s margin by design — a switch that has to be aimed at a
+  // 14px strip is not a feature, it is a puzzle.
+  function tapTurnZoneAt(clientX: number): -1 | 0 | 1 {
+    return edgeZoneAt(clientX, (sheetWidth * TAP_TURN_PCT) / 100);
+  }
+
   function onStageClick(e: ReactMouseEvent) {
     // Ignore clicks on interactive content and active text selections.
     const target = e.target as HTMLElement;
+    // A link in the chapter body: the reader navigates, not the webview.
+    const link = target.closest('a') as HTMLElement | null;
+    if (link) {
+      e.preventDefault();
+      followDocLink(link);
+      return;
+    }
     if (
-      target.closest('a') ||
       target.closest('button') ||
       target.closest('mark.hl') ||
       target.closest('input') ||
@@ -3304,21 +2517,15 @@ export default function Reader() {
     // turn again.
     if (Date.now() - turnedAtRef.current < 300) return;
 
-    // Touch division of labour (微信读书/番茄 school):
-    //   0. a tap while the dictionary card is open dismisses the card; a tap
-    //      inside the card belongs to the card;
-    //   1. otherwise a tap on a word looks it up — wherever the word is;
-    //   2. every remaining tap toggles the chrome. Taps never turn pages on
-    //      touch: the thirds split meant a slightly mis-aimed tap skipped a
-    //      page, so a turn is a horizontal swipe and nothing else.
+    // Touch division of labour (微信读书/番茄 school), one rule: a tap never
+    // turns a page. See `routeTap` for the order of meanings; it is the same
+    // list, called from `onEnd` for a real gesture. This branch only answers a
+    // click the WebView synthesised anyway — after the prevented touchstart the
+    // gesture has already been routed, so anything within the dedupe window is
+    // the tail of that same tap.
     if (touchPrimary) {
-      const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
-      if (lookupCard) {
-        if (!el?.closest('.dict-card')) setLookupCard(null);
-        return;
-      }
-      if (scheduleWordLookup(e.clientX, e.clientY)) return;
-      setChromeOpen((o) => !o);
+      if (Date.now() - tapAtRef.current < 400) return;
+      routeTap(e.clientX, e.clientY);
       return;
     }
 
@@ -3397,385 +2604,6 @@ export default function Reader() {
     };
     stage.addEventListener('wheel', onWheel, { passive: false });
     return () => stage.removeEventListener('wheel', onWheel);
-  }, [mode, pageIndex, pageCount, pagesPerView, prev, next]);
-
-  // Routes one tap (touch, after the reader claimed the gesture) to its
-  // meaning. Same division of labour as onStageClick's touch branch, but it
-  // works on raw coordinates: the native click event never fires for a touch
-  // this reader has prevented.
-  function routeTap(x: number, y: number) {
-    if (Date.now() - turnedAtRef.current < 300) return;
-    const el = document.elementFromPoint(x, y) as HTMLElement | null;
-    // The dictionary card is a floating layer over the text: a tap outside it
-    // dismisses it, a tap inside it belongs to the card (its buttons get real
-    // clicks; blank spots must neither look up the text beneath nor toggle the
-    // chrome).
-    if (lookupCard) {
-      if (!el?.closest('.dict-card')) setLookupCard(null);
-      return;
-    }
-    // A tap on a highlight opens its annotation popover — the mark check the
-    // click path used to do, re-expressed as a hit test.
-    const mark = el?.closest('mark.hl') as HTMLElement | null;
-    if (mark && mark.dataset.annId && mark.dataset.annId !== ANCHOR_ID) {
-      const ann = annotations.find((a) => a.id === mark.dataset.annId);
-      if (ann) {
-        const r = mark.getBoundingClientRect();
-        setNoteDraft(ann.note);
-        setPopover({ x: r.left + r.width / 2, y: r.bottom + 8, ann });
-      }
-      return;
-    }
-    if (scheduleWordLookup(x, y)) return;
-    // Taps never turn pages on touch — a page turn is a horizontal swipe.
-    // Everything that is not a word lookup toggles the chrome, which is also
-    // how the edge menus come and go.
-    setChromeOpen((o) => !o);
-  }
-  const routeTapRef = useRef(routeTap);
-  routeTapRef.current = routeTap;
-
-  /* ---- touch: a horizontal swipe turns the page ---- */
-  // Registered as native listeners so touchmove can be non-passive and own the
-  // gesture: without that the WebView treats a fast horizontal drag as its own
-  // overscroll/back gesture and the page never sees the move events. CSS
-  // (`touch-action: pan-y` on the paged stage) keeps the browser out of the way.
-  //
-  // The reader OWNS the page gesture end to end: touchstart is prevented, so
-  // the browser never starts its own long-press selection, never shows its
-  // floating text menu (the "圆形菜单" the notebook jump used to surface) and
-  // never synthesises a click that would race our routing. Every meaning —
-  // tap, swipe, hold — is decided here.
-  useEffect(() => {
-    if (mode !== 'paged') return;
-    // Listen on the whole reader, not just the stage: the word card and the
-    // chrome bars are siblings of the stage, so a touch that starts on one of
-    // them never bubbles to a stage listener and the swipe is silently dropped.
-    // Looking a word up and then turning the page is the most common sequence
-    // in this reader, and the card sits exactly where the thumb already is.
-    const host = readerRef.current;
-    if (!host) return;
-    // The swipe floor for the paths that never hand the page to the finger —
-    // preview mode, and reduced motion (a page sliding under the thumb is
-    // exactly what that setting asks not to see). Everything else decides on
-    // the drag itself, in releaseDragTurn. 40 px is the 标准 level; the others
-    // scale it so the setting is not silently ignored just because the reader
-    // prefers reduced motion.
-    const MIN_TRAVEL = 40; // px before a drag counts as a page turn
-    const MIN_RATIO = 1.2; // horizontal travel must beat vertical by this much
-    const LP_MS = 450; // hold-to-select threshold, tuned like 微信读书
-    const LP_SLOP = 10; // finger drift that cancels the hold
-    const TAP_MS = 500; // holds longer than this are a press, not a tap
-    // Pulling the page down pulls a tag out of its top edge, and letting go past
-    // the arm point marks the page. The numbers are the ribbon's, not the
-    // finger's: the ribbon lags the finger (TAG_DAMP) so it reads as something
-    // being drawn out of the book rather than as a slider, and it stops growing
-    // at TAG_MAX_RAW so an enthusiastic pull cannot run it down the page.
-    const TAG_ARM = 70; // ribbon height at which a release marks the page
-    const TAG_DAMP = 0.7;
-    const TAG_MAX_RAW = 150;
-    let startX = 0;
-    let startY = 0;
-    let startT = 0;
-    let active = false;
-    let horizontal = false;
-    let pulling = false;
-    let armed = false;
-    let lpTimer = 0;
-    // Set only when the hold actually produced a selection, so a held press on
-    // blank paper still counts as a (chrome-toggling) tap on release.
-    let lpFired = false;
-    // Recent finger positions of the current drag, for the release decision: a
-    // flick has to count even when it barely moved the page, and one frame of
-    // velocity is noise.
-    const samples: Array<{ x: number; t: number }> = [];
-
-    const flickVelocity = (): number => {
-      const now = Date.now();
-      const recent = samples.filter((s) => now - s.t < 120);
-      if (recent.length < 2) return 0;
-      const a = recent[0];
-      const b = recent[recent.length - 1];
-      const dt = b.t - a.t;
-      return dt > 0 ? (b.x - a.x) / dt : 0;
-    };
-
-    const cancelLongPress = () => {
-      window.clearTimeout(lpTimer);
-      lpTimer = 0;
-    };
-
-    // The ribbon is drawn at the finger's pace, and it says what letting go will
-    // do as soon as it is long enough to be a promise: armed is the moment the
-    // colour changes, not the moment anything is written.
-    const drawTag = (raw: number) => {
-      const el = tagRef.current;
-      if (!el) return;
-      const h = Math.round(Math.min(Math.max(raw, 0), TAG_MAX_RAW) * TAG_DAMP);
-      el.style.height = `${h}px`;
-      const next = h >= TAG_ARM;
-      if (next === armed) return;
-      armed = next;
-      if (tagWrapRef.current) tagWrapRef.current.dataset.armed = String(armed);
-      if (armed) {
-        // One tick, exactly where the gesture becomes a commitment.
-        try {
-          navigator.vibrate?.(8);
-        } catch {
-          /* no vibration on this device */
-        }
-      }
-    };
-
-    // Putting the ribbon down. Handing the height back to CSS IS the settle:
-    // `.page-tag` is shut and `.page-tag-wrap.on` is a resting height, so one
-    // deleted inline property covers both outcomes — and the reader's own state
-    // (the bookmark row) decides which of the two the page ends up showing.
-    const releaseTag = (cancel: boolean) => {
-      const el = tagRef.current;
-      const h = el ? parseFloat(el.style.height) || 0 : 0;
-      const fire = !cancel && h >= TAG_ARM;
-      pulling = false;
-      armed = false;
-      const wrap = tagWrapRef.current;
-      if (wrap) {
-        wrap.dataset.drag = 'false';
-        wrap.dataset.armed = 'false';
-      }
-      if (el) el.style.height = '';
-      if (fire) {
-        // The drag was ours end to end; no stray click can follow it.
-        turnedAtRef.current = Date.now();
-        bookmarkToggleRef.current();
-      }
-    };
-
-    // Surfaces that keep native behaviour — their buttons, sliders and inputs
-    // need real click events, and a drag inside them must never turn pages.
-    // The floating cards are deliberately NOT listed: everything interactive
-    // inside them is a button/input (matched below), and a swipe that starts
-    // on the word card must still turn the page. The AI surfaces ARE listed:
-    // a bottom panel scrolled with a thumb, or a privacy dialog being read,
-    // has nothing to do with page turning.
-    const isNativeTarget = (t: EventTarget | null): boolean =>
-      !!(
-        t instanceof Element &&
-        (t.closest('.drawer-mask') ||
-          t.closest('.sheet-mask') ||
-          t.closest('.ai-sheet') ||
-          t.closest('.modal-backdrop') ||
-          t.closest('.reader-chrome') ||
-          t.closest('.sel-handle') ||
-          t.closest('button') ||
-          t.closest('input') ||
-          t.closest('textarea') ||
-          t.closest('a'))
-      );
-
-    const onStart = (e: TouchEvent) => {
-      lpFired = false;
-      samples.length = 0;
-      // Multi-touch is never a page turn (pinch, or a stray second finger).
-      if (e.touches.length !== 1) {
-        active = false;
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      if (isNativeTarget(target)) {
-        active = false;
-        return;
-      }
-      const t = e.touches[0];
-      startX = t.clientX;
-      startY = t.clientY;
-      startT = Date.now();
-      active = true;
-      horizontal = false;
-      pulling = false;
-      armed = false;
-      // Owning the gesture: no native long-press selection, no synthesized
-      // click, no native text handles. Everything below is ours.
-      if (e.cancelable) e.preventDefault();
-      // The card points at a word on the page being left behind.
-      cancelWordLookup();
-      // A new touch on the page ends the previous word selection (dragging a
-      // handle or tapping the toolbar is exempt — see the ignore list above).
-      selLockRef.current = false;
-      contentRef.current?.classList.remove('allow-sel');
-      const s = window.getSelection();
-      if (s && !s.isCollapsed) s.removeAllRanges();
-      // Own the long-press: native selection inside the column layout selects
-      // the whole content box (the "整面变暗" bug), so user-select is disabled
-      // and this timer builds a one-word selection instead.
-      cancelLongPress();
-      lpTimer = window.setTimeout(() => {
-        lpTimer = 0;
-        if (!active) return;
-        // allowCJK: a hold on Chinese text selects that one character (a tap
-        // must not — there is no Chinese dictionary to open).
-        const hit = wordHitAt(startX, startY, true);
-        if (!hit) return;
-        // A tap on the word would have been a lookup; a hold is a selection.
-        try {
-          navigator.vibrate?.(15);
-        } catch {
-          /* no vibration on this device */
-        }
-        lpFired = true;
-        setLookupCard(null);
-        // Blink refuses selections inside user-select:none subtrees, so the
-        // word selection needs the flag on for its whole lifetime (until the
-        // next touchstart, above).
-        contentRef.current?.classList.add('allow-sel');
-        selLockRef.current = true;
-        selRangeRef.current = hit.range;
-        const s = window.getSelection();
-        if (s) {
-          s.removeAllRanges();
-          s.addRange(hit.range);
-        }
-        applySelRange(hit.range);
-        // Swallow the tap that ends the gesture: with a live selection it
-        // would be a no-op anyway, but turning the timestamp also protects the
-        // no-hit case.
-        turnedAtRef.current = Date.now();
-      }, LP_MS);
-    };
-
-    const onMove = (e: TouchEvent) => {
-      if (!active || e.touches.length !== 1) return;
-      const t = e.touches[0];
-      const dx = t.clientX - startX;
-      const dy = t.clientY - startY;
-      if (Math.hypot(dx, dy) > LP_SLOP) cancelLongPress();
-      // A page already in this finger's hand follows it whatever it does next —
-      // it is off its mark, and freezing it mid-drag reads as a dropped gesture.
-      // A page still sliding home from the last flick is NOT in this hand yet:
-      // it is caught below, once this gesture has travelled far enough to be one.
-      const held = dragTurnRef.current;
-      if (held && !held.settling) {
-        if (e.cancelable) e.preventDefault();
-        samples.push({ x: t.clientX, t: Date.now() });
-        if (samples.length > 8) samples.shift();
-        followDrag(dx);
-        return;
-      }
-      if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy)) {
-        horizontal = true;
-        if (e.cancelable) e.preventDefault();
-        // From the first horizontal pixel the page belongs to the finger: it
-        // sits exactly where the drag has taken it, so the gesture is answered
-        // while it happens rather than after it has been judged.
-        samples.push({ x: t.clientX, t: Date.now() });
-        if (samples.length > 8) samples.shift();
-        beginDragTurn(dx);
-        return;
-      }
-      // Down, and downwards by more than sideways: the finger is pulling the
-      // page's tag. A hold that already selected a word is a selection, not a
-      // pull — dragging it is how you extend the selection.
-      if (pulling || (!lpFired && dy > 10 && dy > Math.abs(dx) * MIN_RATIO)) {
-        if (!pulling) {
-          pulling = true;
-          samples.length = 0;
-          if (tagWrapRef.current) tagWrapRef.current.dataset.drag = 'true';
-        }
-        // Non-passive: the WebView must not take a downward drag as its own
-        // overscroll while the ribbon is coming out.
-        if (e.cancelable) e.preventDefault();
-        drawTag(dy);
-      }
-    };
-
-    const onEnd = (e: TouchEvent) => {
-      cancelLongPress();
-      if (!active) return;
-      active = false;
-      const t = e.changedTouches[0];
-      if (!t) {
-        if (pulling) releaseTag(true);
-        else if (dragTurnRef.current) releaseDragTurn(0);
-        return;
-      }
-      const dx = t.clientX - startX;
-      const dy = t.clientY - startY;
-      // A pull is never a tap, however short: a thumb that settles 30px down
-      // the page and lets go there is not asking for the chrome.
-      if (pulling) {
-        releaseTag(false);
-        return;
-      }
-      if (!horizontal) {
-        // A tap: the native click was suppressed at touchstart, so route it
-        // ourselves. A hold that produced a selection is not a tap.
-        if (!lpFired && Date.now() - startT < TAP_MS) routeTapRef.current(t.clientX, t.clientY);
-        return;
-      }
-      // Dismiss whatever floats over the page only once the gesture is over.
-      // Unmounting the element under the finger mid-drag makes the browser
-      // cancel the touch sequence, and the page turn never happens — which is
-      // how "swipe while the word card is open" stayed broken even after the
-      // listener moved to the reader root.
-      const dismiss = () => {
-        setSel(null);
-        setPopover(null);
-        setChromeOpen(false);
-      };
-      // A page that was pulled in owns the release however far it went: it has
-      // to be put down somewhere, finished or returned.
-      if (dragTurnRef.current) {
-        turnedAtRef.current = Date.now();
-        dismiss();
-        releaseDragTurn(flickVelocity());
-        return;
-      }
-      if (Math.abs(dx) < MIN_TRAVEL * turnLevelFactor(turnSensRef.current)) return;
-      if (Math.abs(dx) < Math.abs(dy) * MIN_RATIO) return;
-      // The gesture was ours end to end; no stray click can follow.
-      turnedAtRef.current = Date.now();
-      dismiss();
-      turn(dx < 0 ? 1 : -1);
-    };
-
-    const onCancel = () => {
-      cancelLongPress();
-      active = false;
-      horizontal = false;
-      // The system took the gesture back (a notification shade pulled down, an
-      // app switch): nobody let go, so the page must not be left standing half
-      // turned — and must not be turned on a decision no finger made. A page
-      // still sliding from an earlier flick is not this gesture's to interrupt.
-      // The same goes for a ribbon half out of the book: it goes back, unwritten.
-      if (pulling) releaseTag(true);
-      const held = dragTurnRef.current;
-      if (held && !held.settling) releaseDragTurn(0, true);
-    };
-
-    host.addEventListener('touchstart', onStart, { passive: false });
-    host.addEventListener('touchmove', onMove, { passive: false });
-    host.addEventListener('touchend', onEnd, { passive: true });
-    host.addEventListener('touchcancel', onCancel, { passive: true });
-    return () => {
-      cancelLongPress();
-      host.removeEventListener('touchstart', onStart);
-      host.removeEventListener('touchmove', onMove);
-      host.removeEventListener('touchend', onEnd);
-      host.removeEventListener('touchcancel', onCancel);
-      // A re-registration (page change, mode switch, rotation) mid-gesture
-      // orphans the drag: put the page back rather than leave it half turned.
-      // Not while a chapter turn is handing over, though — that drag is the
-      // chapter load's, and the handoff drops it when the new page is painted.
-      if (dragTurnRef.current && !peekHandoffRef.current) {
-        dragTurnRef.current = null;
-        window.clearTimeout(dragEndTimer.current);
-        // No transition here: the offset is being abandoned, not settled, and a
-        // slide running on while the sheet changes under it would be seen.
-        placeDrag(0, true);
-        setTurnDrag(null);
-      }
-      // Same for a pull caught by the re-registration: retract, write nothing.
-      if (pulling) releaseTag(true);
-    };
   }, [mode, pageIndex, pageCount, pagesPerView, prev, next]);
 
   /* ---- detour (opened from the notebook) ---- */
@@ -3865,8 +2693,16 @@ export default function Reader() {
     if (current) {
       // Scrolling has no page index, so the anchor has to come from the text at
       // the top of the pane — writing 0 here is what made "last read" always
-      // mean "start of the chapter".
-      const off = mode === 'paged' ? offsetForPage(pageIndex) : offsetAtViewportTop();
+      // mean "start of the chapter". While 听书 is reading, the position is the
+      // sentence being heard: the reader leaving the book is not a statement
+      // that they moved to the page their eyes ended up on.
+      const voice = voicePosRef.current;
+      const off =
+        voice && voice.cid === current
+          ? voice.off
+          : mode === 'paged'
+            ? offsetForPage(pageIndex)
+            : offsetAtViewportTop();
       const total = mode === 'paged' ? pageCount : 1;
       api.saveProgress(id, current, off, total).catch(() => {});
     }
@@ -3962,8 +2798,10 @@ export default function Reader() {
           turn(e.shiftKey ? -1 : 1);
         }
       } else {
-        if (e.key === 'ArrowLeft' && prev) setCurrent(prev.id);
-        if (e.key === 'ArrowRight' && next) setCurrent(next.id);
+        // Scroll mode steps chapters from the keyboard. Same rule as the
+        // buttons: the section on screen, not the file that holds it.
+        if (e.key === 'ArrowLeft') stepChapter(-1);
+        if (e.key === 'ArrowRight') stepChapter(1);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -4245,8 +3083,16 @@ export default function Reader() {
     const el = contentRef.current;
     if (!el) return;
     const root = el;
+    // The release that dismisses a card is spent on the card: the click the
+    // browser synthesises right after it belongs to that dismissal, not to
+    // whatever word sits under the finger. Paged mode reaches the same
+    // conclusion inside `routeTap`, which still sees the card in its state;
+    // this effect is never re-registered when a card opens, so it asks the DOM
+    // instead of a variable that would be one card out of date.
+    let cardJustDismissed = false;
     function onMouseUp() {
       // Any new interaction in the text dismisses the previous dictionary card.
+      cardJustDismissed = !!document.querySelector('.dict-card');
       setLookupCard(null);
       syncSelectionFromDom();
     }
@@ -4277,24 +3123,26 @@ export default function Reader() {
       // click against the page-turn zones; scrolling has none, so the lookup
       // happens here.
       if (mode !== 'scroll') return;
-      if (
-        target.closest('a') ||
-        target.closest('button') ||
-        target.closest('input') ||
-        target.closest('textarea')
-      ) {
+      const link = target.closest('a') as HTMLElement | null;
+      if (link) {
+        e.preventDefault();
+        followDocLink(link);
+        return;
+      }
+      if (target.closest('button') || target.closest('input') || target.closest('textarea')) {
         return;
       }
       const selection = window.getSelection();
       if (selection && !selection.isCollapsed && selection.toString().trim()) return;
-      // Touch division of labour, same as paged mode: a tap on a word looks it
-      // up; only a tap in the middle third of the screen toggles the chrome —
-      // the horizontal thirds do nothing in scroll mode (no pages to turn),
-      // and a tap anywhere summoning the menu read as a bug.
+      // Touch division of labour, same as paged mode — one router, two modes: a
+      // tap on a word looks it up; a tap anywhere else opens or closes the
+      // chrome. The one rule the modes do not share lives inside `routeTap`.
       if (touchPrimary) {
-        if (scheduleWordLookup(e.clientX, e.clientY)) return;
-        const r = e.clientX / Math.max(1, window.innerWidth);
-        if (r > 1 / 3 && r < 2 / 3) setChromeOpen((o) => !o);
+        if (cardJustDismissed) {
+          cardJustDismissed = false;
+          return;
+        }
+        routeTapRef.current(e.clientX, e.clientY);
         return;
       }
       scheduleWordLookup(e.clientX, e.clientY);
@@ -4722,7 +3570,7 @@ export default function Reader() {
   // The tag on the page itself. It is shown whether or not the chrome is open —
   // it is the page's own state, and it is what a downward pull moves — so it is
   // computed unconditionally in paged mode. Scrolling has no page for a tag to
-  // hang from (and no pull gesture: the touch effect only runs when paged).
+  // hang from (and no pull gesture: the gesture only runs in paged mode).
   const pageTagged = mode === 'paged' && currentPageBookmark() !== null;
 
   const iconBack = (
@@ -4827,6 +3675,43 @@ export default function Reader() {
     </div>
   );
 
+  // 目录 / 书签 / 划线 are three views of one drawer, and on the phone the foot
+  // of that drawer is where they switch. Closing it to reach the chrome and
+  // open the next one is three taps for what a thumb does in one — and on a
+  // phone that chrome is the thing the drawer was covering.
+  //
+  // All three flags move in one event, so React renders once and the mask never
+  // unmounts between them: the panel swaps in place instead of blinking shut.
+  const drawerSwitch = touchPrimary ? (
+    <div className="drawer-switch" role="tablist" aria-label="目录 / 书签 / 划线">
+      {(
+        [
+          ['toc', '目录', iconToc],
+          ['bm', '书签', iconBookmark(false)],
+          ['ann', '划线', iconPen],
+        ] as const
+      ).map(([key, label, icon]) => {
+        const on = key === 'toc' ? tocOpen : key === 'bm' ? bmOpen : annOpen;
+        return (
+          <button
+            key={key}
+            role="tab"
+            aria-selected={on}
+            className={`drawer-switch-tab${on ? ' on' : ''}`}
+            onClick={() => {
+              setTocOpen(key === 'toc');
+              setBmOpen(key === 'bm');
+              setAnnOpen(key === 'ann');
+            }}
+          >
+            {icon}
+            <span>{label}</span>
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
   // The touch chrome is ALWAYS mounted; closed state is just .chrome-hidden
   // (opacity/visibility). Mounting and unmounting fixed bars forces Android
   // WebView to rebuild its layer tree, which flashed the whole page — the
@@ -4842,7 +3727,7 @@ export default function Reader() {
       >
         {iconBack}
       </button>
-      <div className="m-title">{currentChapter?.title || book.title}</div>
+      <div className="m-title">{displayTitle}</div>
       <button
         className="chrome-icon text ai-guide-btn"
         onClick={openGuide}
@@ -4868,8 +3753,8 @@ export default function Reader() {
       <div className="m-slider-row">
         <button
           className="chrome-icon text"
-          disabled={!prev || !!preview}
-          onClick={() => prev && openChapter(prev.id, { type: 'last' })}
+          disabled={!prevTarget || !!preview}
+          onClick={() => stepChapter(-1)}
         >
           上一章
         </button>
@@ -4892,8 +3777,8 @@ export default function Reader() {
         />
         <button
           className="chrome-icon text"
-          disabled={!next || !!preview}
-          onClick={() => next && openChapter(next.id, { type: 'first' })}
+          disabled={!nextTarget || !!preview}
+          onClick={() => stepChapter(1)}
         >
           下一章
         </button>
@@ -5280,16 +4165,36 @@ export default function Reader() {
                 </button>
               </div>
             </div>
+            {/* Off is a legitimate choice, not a fallback: ADR-43 shipped "a
+                tap never turns the page" and a reader who liked it must be able
+                to keep it. Only paged mode answers — see `routeTap`. */}
+            <div className="rd-set-row">
+              <span className="rd-set-label">
+                点两侧翻页
+                <small className="rd-set-desc">
+                  左右各 {TAP_TURN_PCT}% 点一下翻页 · 仅翻页模式
+                </small>
+              </span>
+              <button
+                role="switch"
+                aria-checked={tapTurn}
+                aria-label="点两侧翻页"
+                className={`rd-switch${tapTurn ? ' on' : ''}`}
+                onClick={() => setTapTurn((v) => !v)}
+              >
+                <span className="rd-switch-knob" />
+              </button>
+            </div>
             {/* How far a horizontal drag has to go. The number shown is the
                 one the gesture actually uses, measured against this spread, so
                 a reader can pick a level and see what it means in pixels
-                instead of guessing what "灵敏" is worth. */}
-            <div className="rd-set-row">
+                instead of guessing what "灵敏" is worth. Four levels do not fit
+                beside this label on a phone; see .wide-seg in styles.css. */}
+            <div className="rd-set-row wide-seg">
               <span className="rd-set-label">
                 翻页灵敏度
                 <small className="rd-set-desc">
-                  拖过约 {Math.round(turnThresholds(turnSens, turnGeomRef.current.stride).far)} px
-                  翻页
+                  约 {Math.round(turnThresholds(turnSens, turnGeomRef.current.stride).far)} px 翻页
                 </small>
               </span>
               <div className="rd-seg tight">
@@ -5534,7 +4439,7 @@ export default function Reader() {
           (the reader may turn the chrome off and still want pause). */}
       {listen && (
         <ListenBar
-          title={currentChapter?.title || book.title}
+          title={displayTitle}
           playing={listen.playing}
           rate={listen.rate}
           index={listen.index}
@@ -5555,69 +4460,16 @@ export default function Reader() {
       )}
 
       {listenSheet && (
-        <div className="sheet-mask" onClick={() => setListenSheet(false)}>
-          <div className="sheet rd-sheet" onClick={(e) => e.stopPropagation()}>
-            {/* Two engines, one switch. 系统 is the phone's own TTS: free,
-                offline, unlimited, and a bit robotic. 在线 is a neural voice
-                that needs the network and is not an official API — the note
-                under the switch says so rather than pretending otherwise. */}
-            <div className="rd-set-row">
-              <span className="rd-set-label">
-                音色来源
-                <small className="rd-set-desc">
-                  {listenEngine === 'online'
-                    ? '在线音色需联网，音质接近真人'
-                    : '系统引擎：离线可用，不限量，声音偏机械'}
-                </small>
-              </span>
-              <div className="rd-seg tight">
-                <button
-                  className={listenEngine === 'system' ? 'on' : ''}
-                  onClick={() => switchListenEngine('system')}
-                >
-                  系统
-                </button>
-                <button
-                  className={listenEngine === 'online' ? 'on' : ''}
-                  onClick={() => switchListenEngine('online')}
-                >
-                  在线
-                </button>
-              </div>
-            </div>
-            {listenEngine === 'online' && (
-              <div className="rd-set-row rd-voice-row">
-                <span className="rd-set-label">音色</span>
-                <div className="rd-voices">
-                  {(edgeVoices || []).map((v) => (
-                    <button
-                      key={v.name}
-                      className={`rd-voice${listenVoice === v.name ? ' on' : ''}`}
-                      onClick={() => switchListenVoice(v.name)}
-                    >
-                      {v.label}
-                    </button>
-                  ))}
-                  {!edgeVoices?.length && <span className="rd-set-desc">载入中…</span>}
-                </div>
-              </div>
-            )}
-            <div className="rd-set-row last">
-              <span className="rd-set-label">语速</span>
-              <div className="rd-seg tight">
-                {LISTEN_RATES.map((r) => (
-                  <button
-                    key={r}
-                    className={listenRate === r ? 'on' : ''}
-                    onClick={() => setListenRateTo(r)}
-                  >
-                    {r}×
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <ListenSettings
+          engine={listenEngine}
+          voice={listenVoice}
+          rate={listenRate}
+          voices={edgeVoices}
+          onEngine={switchListenEngine}
+          onVoice={switchListenVoice}
+          onRate={setListenRateTo}
+          onClose={() => setListenSheet(false)}
+        />
       )}
     </>
   );
@@ -5658,7 +4510,7 @@ export default function Reader() {
 
   if (mode === 'scroll') {
     return (
-      <div className="reader">
+      <div className={`reader${listen ? ' listening' : ''}`}>
         <aside className="toc">
           <div className="toc-head">
             {hasNav ? <TocSeg view={tocView} onChange={setTocView} /> : <span>目录</span>}
@@ -5745,11 +4597,11 @@ export default function Reader() {
           {overlayLayer}
 
           <div className="reader-nav">
-            <button className="btn" disabled={!prev} onClick={() => prev && openChapter(prev.id)}>
-              ← {prev ? prev.title.slice(0, 18) : '已是第一章'}
+            <button className="btn" disabled={!prevTarget} onClick={() => stepChapter(-1)}>
+              ← {prevTarget ? prevTarget.title.slice(0, 18) : '已是第一章'}
             </button>
-            <button className="btn" disabled={!next} onClick={() => next && openChapter(next.id)}>
-              {next ? next.title.slice(0, 18) : '已是最后一章'} →
+            <button className="btn" disabled={!nextTarget} onClick={() => stepChapter(1)}>
+              {nextTarget ? nextTarget.title.slice(0, 18) : '已是最后一章'} →
             </button>
           </div>
         </div>
@@ -5769,7 +4621,6 @@ export default function Reader() {
   // that sells "a book lying on a desk" — corner radius, drop shadow, the stack
   // of pages peeking out — is dropped, because there is no desk in frame.
   const fillLayout = touchPrimary;
-  const viewWidth = pagesPerView * sheetWidth + (pagesPerView - 1) * pageGap;
   const columnGap = sheetWidth + pageGap - contentWidth;
   const geometryReady = sheetWidth > 0 && contentWidth > 0;
   // Covered page-edge thickness: how much of the "next/previous pages" stack
@@ -5787,7 +4638,8 @@ export default function Reader() {
       className={
         'reader reader-paged' +
         (tocDocked ? ' toc-docked' : '') +
-        (fillLayout ? ' reader-fill' : '')
+        (fillLayout ? ' reader-fill' : '') +
+        (listen ? ' listening' : '')
       }
       ref={readerRef}
     >
@@ -5919,7 +4771,7 @@ export default function Reader() {
               ref={dragLayerRef}
               onTransitionEnd={(e) => {
                 if (e.target !== e.currentTarget || e.propertyName !== 'transform') return;
-                if (dragTurnRef.current?.settling) finishDragTurn();
+                pageTurns.onSettleEnd();
               }}
             >
               <div
@@ -5965,7 +4817,7 @@ export default function Reader() {
               travels. Keyed on the turn so every turn restarts the animation;
               it is a shadow over static text, so nothing has to re-layout for
               it to move. A gesture turn drives it by hand instead, matching the
-              page: see placeBand. */}
+              page: see placeBand in `usePageTurns.ts`. */}
           {geometryReady && (turnDrag || turnFx) && (
             <div
               key={turnDrag ? 'drag' : `sweep-${turnFx!.id}`}
@@ -6028,8 +4880,8 @@ export default function Reader() {
                   <span>{book.author || '未知作者'}</span>
                 </div>
               </div>
-              <div className="chrome-center" title={currentChapter?.title || undefined}>
-                {currentChapter?.title || '尚未打开章节'}
+              <div className="chrome-center" title={displayTitle || undefined}>
+                {displayTitle || '尚未打开章节'}
               </div>
               <div className="chrome-right">
                 <span className="muted" style={{ fontSize: 12 }}>
@@ -6121,6 +4973,7 @@ export default function Reader() {
                 onToggle={toggleToc}
               />
             </div>
+            {drawerSwitch}
           </aside>
         </div>
       )}
@@ -6166,6 +5019,7 @@ export default function Reader() {
                 })
               )}
             </div>
+            {drawerSwitch}
           </aside>
         </div>
       )}
@@ -6208,6 +5062,7 @@ export default function Reader() {
                 })
               )}
             </div>
+            {drawerSwitch}
           </aside>
         </div>
       )}

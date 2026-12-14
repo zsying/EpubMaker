@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -316,6 +317,14 @@ func toChapterDTO(c ChapterRow) ChapterDTO {
 /* ----------------------------- queries ----------------------------- */
 
 func GetBookRow(id string) (*BookRow, error) {
+	// The gate every path that reaches a book by id passes through: the editor,
+	// the export, the split, the cover swap, the outline, the outline's titles.
+	// The lock used to be checked in GetBook and GetChapterRow only, which left
+	// all of those open; putting it here means a new caller inherits the guard
+	// instead of having to remember it.
+	if err := requireUnlocked(id); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -419,11 +428,8 @@ func warmMissingThumbs(books []BookRow) {
 }
 
 func GetBook(id string) (*BookDTO, error) {
-	// A locked shelf's books are not openable, and the guard belongs here
+	// A locked shelf's books are not openable, and the guard sits in GetBookRow
 	// rather than in the shelf page: /books/:id/read is one typed URL away.
-	if bookShelfLocked(id) {
-		return nil, ErrShelfLocked
-	}
 	row, err := GetBookRow(id)
 	if err != nil {
 		return nil, err
@@ -465,6 +471,11 @@ func GetBookTOC(bookID string) ([]epub.TOCEntry, error) {
 }
 
 func ListChapters(bookID string) ([]ChapterDTO, error) {
+	// The outline carries every chapter title, which is most of what a shelf
+	// page would have been hiding.
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -508,6 +519,11 @@ func GetChapterRow(bookID, chapterID string) (*ChapterRow, error) {
 }
 
 func ListAssets(bookID string) ([]AssetRow, error) {
+	// Asset hrefs name the chapter files themselves: "chapters/03.xhtml" plus a
+	// size is already a table of contents.
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -671,13 +687,14 @@ func ListTrash() ([]TrashItem, error) {
 			id = e.Name()
 		}
 		row, err := GetBookRow(id)
+		// A locked shelf's books stay out of the trash list too: "deleted" must
+		// not become the way to read the titles the shelf is hiding. GetBookRow
+		// refuses them now, so the refusal itself is the signal to skip.
+		if errors.Is(err, ErrShelfLocked) {
+			continue
+		}
 		if err != nil {
 			return nil, err
-		}
-		// A locked shelf's books stay out of the trash list too: "deleted" must
-		// not become the way to read the titles the shelf is hiding.
-		if row != nil && shelfLocked(row.ShelfID.String) {
-			continue
 		}
 		if row != nil {
 			items = append(items, TrashItem{
@@ -797,7 +814,10 @@ func GetChapterSource(bookID, chapterID string) (*ChapterSource, error) {
 	}
 	raw, err := storage.ReadContentText(bookID, ch.Href)
 	if err != nil {
-		raw = ""
+		// Reporting an unreadable file as an empty chapter is what let a merge
+		// write that emptiness over the target and then delete its sources. A
+		// chapter that cannot be read is an error, not an empty chapter.
+		return nil, fmt.Errorf("读取章节「%s」失败: %w", ch.Title, err)
 	}
 	return &ChapterSource{Title: ch.Title, HTML: strings.TrimSpace(html.ExtractBody(raw))}, nil
 }
@@ -918,6 +938,42 @@ func CreateChapter(bookID string, opts ChapterCreateOpts) (*ChapterDTO, error) {
 	return nil, nil
 }
 
+// deleteChapterRow removes one chapter row and closes the gap in idx. It takes
+// the connection rather than opening a transaction of its own, so a merge can
+// delete its sources inside the transaction that also records the merged body.
+func deleteChapterRow(d *sql.DB, bookID, chapterID string) error {
+	if _, e := d.Exec(`DELETE FROM chapters WHERE id = ?`, chapterID); e != nil {
+		return e
+	}
+	rest, e := d.Query(`SELECT id FROM chapters WHERE book_id = ? ORDER BY idx ASC`, bookID)
+	if e != nil {
+		return e
+	}
+	defer rest.Close()
+	ids := []string{}
+	for rest.Next() {
+		var rid string
+		if e := rest.Scan(&rid); e != nil {
+			return e
+		}
+		ids = append(ids, rid)
+	}
+	if e := rest.Err(); e != nil {
+		return e
+	}
+	st, e := d.Prepare(`UPDATE chapters SET idx = ? WHERE id = ?`)
+	if e != nil {
+		return e
+	}
+	defer st.Close()
+	for i, rid := range ids {
+		if _, e := st.Exec(i, rid); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
 func DeleteChapter(bookID, chapterID string) (bool, error) {
 	ch, err := GetChapterRow(bookID, chapterID)
 	if err != nil {
@@ -927,34 +983,11 @@ func DeleteChapter(bookID, chapterID string) (bool, error) {
 		return false, nil
 	}
 	if e := db.Tx(func() error {
-		d, _ := db.Open()
-		if _, e := d.Exec(`DELETE FROM chapters WHERE id = ?`, chapterID); e != nil {
-			return e
-		}
-		rest, e := d.Query(`SELECT id FROM chapters WHERE book_id = ? ORDER BY idx ASC`, bookID)
+		d, e := db.Open()
 		if e != nil {
 			return e
 		}
-		defer rest.Close()
-		ids := []string{}
-		for rest.Next() {
-			var rid string
-			if e := rest.Scan(&rid); e != nil {
-				return e
-			}
-			ids = append(ids, rid)
-		}
-		st, e := d.Prepare(`UPDATE chapters SET idx = ? WHERE id = ?`)
-		if e != nil {
-			return e
-		}
-		defer st.Close()
-		for i, rid := range ids {
-			if _, e := st.Exec(i, rid); e != nil {
-				return e
-			}
-		}
-		return nil
+		return deleteChapterRow(d, bookID, chapterID)
 	}); e != nil {
 		return false, e
 	}
@@ -1024,22 +1057,66 @@ func MergeChapters(bookID, targetID string, sourceIDs []string) ([]ChapterDTO, e
 	if len(sources) == 0 {
 		return chapters, nil
 	}
-	merged := ""
-	if t, err := GetChapterSource(bookID, targetID); err == nil && t != nil {
-		merged = t.HTML
+	// Every part is read before anything is written. A source that disappears
+	// between the listing and the read must fail the merge: skipping it wrote a
+	// short target and then deleted that source, losing the text for good.
+	//
+	// The parts are rebased on the way in. Resource URLs and cross-document
+	// links inside a source are relative to that source's own file, so pasting
+	// the body into the target document left every image in the appended half
+	// pointing at a path that does not exist from there — 5 of 65 books in a
+	// real library keep their chapters in more than one directory.
+	doc, err := storage.ReadContentText(bookID, target.Href)
+	if err != nil {
+		return nil, fmt.Errorf("读取章节「%s」失败: %w", target.Title, err)
 	}
-	for _, s := range sources {
-		if part, err := GetChapterSource(bookID, s.ID); err == nil && part != nil {
-			merged += "\n<hr class=\"epubmaker-merge\"/>\n" + part.HTML
-		}
+	merged := strings.TrimSpace(html.ExtractBody(doc))
+	taken := map[string]bool{}
+	for _, id := range html.IDs(merged) {
+		taken[id] = true
 	}
-	if _, err := UpdateChapter(bookID, targetID, ChapterPatch{HTML: &merged}); err != nil {
-		return nil, err
-	}
-	for _, s := range sources {
-		if _, err := DeleteChapter(bookID, s.ID); err != nil {
+	for i, s := range sources {
+		part, err := GetChapterSource(bookID, s.ID)
+		if err != nil {
 			return nil, err
 		}
+		if part == nil {
+			return nil, fmt.Errorf("章节「%s」已不存在", s.Title)
+		}
+		body := html.RenameIds(part.HTML, taken, fmt.Sprintf("m%d_", i+1))
+		body = html.RebaseDocLinks(body, s.Href, target.Href)
+		body = html.RebaseResourceUrls(body, s.Href, target.Href)
+		merged += "\n<hr class=\"epubmaker-merge\"/>\n" + body
+	}
+
+	// The body is written first, then the rows go in one transaction. The
+	// other order loses the sources outright if the disk refuses the write;
+	// deleting a row at a time left a book whose chapters were half merged.
+	// A failed transaction puts the original body back, because text that no
+	// row points at any more is damage the reader cannot see.
+	next := html.ReplaceBody(doc, merged)
+	if err := storage.WriteContent(bookID, target.Href, []byte(next)); err != nil {
+		return nil, err
+	}
+	if err := db.Tx(func() error {
+		d, e := db.Open()
+		if e != nil {
+			return e
+		}
+		if _, e := d.Exec(`UPDATE chapters SET updated_at = ? WHERE id = ?`, nowIso(), targetID); e != nil {
+			return e
+		}
+		for _, s := range sources {
+			if e := deleteChapterRow(d, bookID, s.ID); e != nil {
+				return e
+			}
+		}
+		return touchBook(bookID)
+	}); err != nil {
+		if rerr := storage.WriteContent(bookID, target.Href, []byte(doc)); rerr != nil {
+			return nil, fmt.Errorf("%w（且无法回滚正文: %v）", err, rerr)
+		}
+		return nil, err
 	}
 	return ListChapters(bookID)
 }
@@ -1048,6 +1125,11 @@ func MergeChapters(bookID, targetID string, sourceIDs []string) ([]ChapterDTO, e
 
 // AssetFilePath returns the absolute disk path for a content href.
 func AssetFilePath(bookID, href string) (string, error) {
+	// The shortest route to a locked shelf's text: no query, no guard, just a
+	// path on disk. Whatever serves this to the WebView is now behind the lock.
+	if err := requireUnlocked(bookID); err != nil {
+		return "", err
+	}
 	return storage.ContentPath(bookID, href)
 }
 

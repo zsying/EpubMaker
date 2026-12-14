@@ -14,7 +14,6 @@ package opds
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +26,7 @@ import (
 	"time"
 
 	"epubmaker-desktop/internal/epub"
+	"epubmaker-desktop/internal/netx"
 )
 
 // OPDS / Atom relation types. The acquisition family is prefix-matched because
@@ -559,13 +559,11 @@ func get(ctx context.Context, s Source, rawURL, accept string, max int64, timeou
 	return body, nil
 }
 
+// client is the outbound client for one source. Both variants come from netx so
+// the dial prefers IPv4: a catalogue hosted behind a route that resets IPv6 TLS
+// hellos was otherwise "无法连接到 OPDS 服务器".
 func client(s Source) *http.Client {
-	if !s.Insecure {
-		return http.DefaultClient
-	}
-	return &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-	}
+	return &http.Client{Transport: netx.Transport(s.Insecure)}
 }
 
 /* --------------------------------- helpers -------------------------------- */

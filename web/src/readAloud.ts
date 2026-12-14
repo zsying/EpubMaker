@@ -14,6 +14,37 @@ import { chapterHost } from './sentence';
 
 export type Span = { start: number; end: number; text: string };
 
+/* ------------------------------- sentence ids ------------------------------ */
+
+/** A sentence's id on the wire is `<chapter>:<index>`.
+ *
+ * A bare index is enough while the engine queue only ever holds one chapter,
+ * and it stops being enough the moment the queue spans a boundary: the phone's
+ * engine reads on with the screen off (that is the point of queueing a whole
+ * chapter there), so by the time the page hears from it again the id may name a
+ * chapter that is not the one on screen. Without the chapter in the id the page
+ * cannot tell "sentence 4 of this chapter" from "sentence 4 of the next one",
+ * and the two failure modes are both silent: the page stays on the old chapter
+ * while the voice reads the new one, or the highlight lands on a different
+ * sentence that happens to share the number.
+ *
+ * `lastIndexOf` on both ends: chapter ids are opaque strings and are allowed to
+ * contain a colon, an index is not. */
+export function spanSid(cid: string, index: number): string {
+  return `${cid}:${index}`;
+}
+
+/** The inverse, or null for an id that cannot be one of ours. */
+export function parseSid(sid: string): { cid: string; index: number } | null {
+  if (!sid) return null;
+  const at = sid.lastIndexOf(':');
+  if (at <= 0 || at === sid.length - 1) return null;
+  const cid = sid.slice(0, at);
+  const index = Number(sid.slice(at + 1));
+  if (!cid || !Number.isFinite(index) || index < 0 || !Number.isInteger(index)) return null;
+  return { cid, index };
+}
+
 /* ------------------------------ sentence split ----------------------------- */
 
 const BLOCK = new Set([
@@ -61,6 +92,10 @@ const CLOSER = /["'”’）)」』】〕]/;
 /** Where an over-long span may be cut, best pause first. Same set the reader
  * hears as a beat: clause punctuation, ellipsis, em dash. */
 const SOFT = /[，、,:：；;…—]/;
+
+/** A character a voice can actually say. A span without one is a leftover —
+ * see `mergeMuteSpans`. */
+const SPEAKABLE = /[\p{L}\p{N}]/u;
 
 /** Longest text handed to a single utterance. Cloud voices bill and stall by
  * length; the system engine's prosody also drifts on very long input, and a
@@ -110,6 +145,56 @@ function pushSegment(out: Span[], start: number, raw: string) {
     t = t.slice(at);
   }
   pushTrimmed(out, s, t);
+}
+
+/**
+ * Joins spans that hold nothing a voice can say to the sentence beside them.
+ *
+ * The splitter cuts *before* the first character after a terminator that is
+ * neither a terminator nor a closing quote, so a line ending in two marks —
+ * "他停下脚步。、", a paragraph that is a bare 顿号 from a txt-converted book —
+ * leaves the second mark behind as a span of its own. That span is unreadable,
+ * and both engines fail on it in their own way: the phone's engine reports
+ * neither `start` nor `done` (the reading stops there, silently), and the
+ * online voice answers with no audio, which the player treats as three failed
+ * attempts and then closes the session on.
+ *
+ * Merged into the sentence before it, the leftover is read as the pause it
+ * already was, and no character is dropped on the way — offsets still cover it,
+ * so the band and the progress record keep pointing at real text.
+ *
+ * A mute span at the very start of a chapter has no sentence before it; it
+ * waits and joins the first one that comes. A chapter with nothing but marks
+ * yields no spans at all, which `startListen` already answers with "这一章没有
+ * 可朗读的文字".
+ */
+function mergeMuteSpans(spans: Span[]): Span[] {
+  const out: Span[] = [];
+  let lead: Span | null = null;
+  for (const s of spans) {
+    if (SPEAKABLE.test(s.text)) {
+      if (lead) {
+        out.push({ start: lead.start, end: s.end, text: lead.text + s.text });
+        lead = null;
+      } else {
+        out.push(s);
+      }
+      continue;
+    }
+    const prev = out[out.length - 1];
+    if (prev) {
+      // Same sentence, one range: the gap between them is whitespace, and the
+      // marks belong after the words they follow.
+      prev.end = s.end;
+      prev.text += s.text;
+    } else if (lead) {
+      lead.end = s.end;
+      lead.text += s.text;
+    } else {
+      lead = { ...s };
+    }
+  }
+  return out;
 }
 
 /**
@@ -165,7 +250,7 @@ export function chapterSpans(html: string): Span[] {
     offset += text.length;
   }
   cut();
-  return out;
+  return mergeMuteSpans(out);
 }
 
 /** Index of the span containing `offset` — the sentence being read when the
@@ -242,6 +327,81 @@ const SLOW_FETCH_MS = 1500;
 /** Silence between two sentences that is long enough to be heard as a stall. */
 const SLOW_GAP_MS = 600;
 
+/* ------------------------------ stall diagnostics --------------------------
+   `record()` runs *after* `play()` returns, so everything between "pushed" and
+   "finished" used to be a blind spot: a hung fetch and a hung `<audio>` both
+   left the log with nothing in it, and they need completely different repairs
+   (win the audio focus back / rebuild the element). The watchers below only
+   *look* — nothing here settles, rejects or retries anything, so a stalled
+   sentence stays stalled. What changes is that the next occurrence says which
+   await it was.
+
+   The first sample is deliberately late: a 110-character sentence legitimately
+   takes twenty seconds to say, and a line for every long sentence would bury
+   the one that matters. A sample is a warning only when nothing is moving —
+   a slow sentence is not a stuck one. */
+const PLAY_WATCH_MS = 15000;
+const PLAY_SAMPLE_MS = 10000;
+const PLAY_SAMPLES_MAX = 12;
+const FETCH_WATCH_MS = 10000;
+const FETCH_SAMPLE_MS = 20000;
+const FETCH_SAMPLES_MAX = 6;
+
+/** Media events worth keeping: each is a state change the element made on its
+ * own, and a wedged element's last event is usually the whole story. */
+const WATCHED_EVENTS = [
+  'playing',
+  'pause',
+  'waiting',
+  'stalled',
+  'suspend',
+  'emptied',
+  'abort',
+  'canplay',
+  'loadedmetadata',
+  'error',
+];
+
+/** Samples a pending operation until it is stopped, then forgets it. Returns
+ * the stop function; the caller wires it to both outcomes.
+ *
+ * Never throws into the caller and never touches the operation itself: a
+ * diagnostic line must not be the reason the reading stops. */
+function watchPending(
+  msg: string,
+  first: number,
+  every: number,
+  max: number,
+  sample: (n: number) => { detail: string; stuck: boolean },
+): () => void {
+  let stopped = false;
+  let n = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (ms: number) => {
+    timer = setTimeout(() => {
+      if (stopped) return;
+      n += 1;
+      let s: { detail: string; stuck: boolean };
+      try {
+        s = sample(n);
+      } catch (e) {
+        s = { detail: `第 ${n} 次采样失败 ${String(e)}`, stuck: true };
+      }
+      try {
+        log(s.stuck ? 'warn' : 'debug', msg, s.detail);
+      } catch {
+        /* where the log goes is the reader's business; never let it break playback */
+      }
+      if (n < max) arm(every);
+    }, ms);
+  };
+  arm(first);
+  return () => {
+    stopped = true;
+    if (timer !== undefined) clearTimeout(timer);
+  };
+}
+
 /** The Android bridge, or null in a desktop / browser host. */
 export function nativeTts(): {
   prepare(): void;
@@ -252,6 +412,12 @@ export function nativeTts(): {
   setVoice(name: string): void;
   /** Optional: the notification/session surface, absent on older bridges. */
   setNowPlaying?(json: string): void;
+  /** Optional: the bridge keeps its own queue and cursor, so pausing does not
+   *  have to throw that queue away. Absent on older bridges, where the reader
+   *  falls back to clearing and re-pushing. */
+  pause?(): void;
+  /** False when the bridge has no queue left to continue from. */
+  resume?(): boolean;
 } | null {
   const w = window as unknown as {
     EpubMakerTts?: { speak?: unknown };
@@ -324,6 +490,56 @@ export function ttsAvailability(): { system: boolean; web: boolean } {
 /** Warm the Android engine up so the first tap does not pay the init cost. */
 export function prepareTts(engine: TtsEngine) {
   if (engine === 'system') nativeTts()?.prepare();
+}
+
+/** Where the phone's engine is *now*, for a reader that has just come back.
+ *
+ * A screen-off WebView is frozen (see docs/troubleshooting.md): the `start`
+ * events the engine emits during that time never arrive, while the engine keeps
+ * reading — its queue lives in Java. So on the way back the only source of
+ * truth is the bridge, and this is the question to ask it.
+ *
+ * `sid` is the id of the sentence sounding now (`null` when there is none) and
+ * carries its chapter, so a queue that crossed a boundary while the screen was
+ * off is still resolvable. `speaking` is whether there is speech left in the
+ * engine; `active` is whether the session itself is still up — a paused one has
+ * `speaking: false` but is not over, and the two are answered differently: the
+ * first keeps the bar, the second takes it away. */
+export function nativeVoicePosition(): {
+  sid: string | null;
+  speaking: boolean;
+  active: boolean;
+  paused: boolean;
+} | null {
+  const bridge = nativeTts();
+  if (!bridge) return null;
+  let raw = '';
+  try {
+    raw = bridge.status?.() || '';
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const st = JSON.parse(raw) as {
+      sid?: unknown;
+      speaking?: unknown;
+      active?: unknown;
+      paused?: unknown;
+    };
+    // An empty id is "no sentence sounding"; it is never id 0.
+    const id = typeof st.sid === 'string' ? st.sid.trim() : '';
+    return {
+      sid: id ? id : null,
+      speaking: st.speaking === true,
+      // Bridges from before the session flags answered without them; `speaking`
+      // is then the only evidence there was, so it stands in for `active`.
+      active: st.active === undefined ? st.speaking === true : st.active === true,
+      paused: st.paused === true,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /* The Web Speech path — desktop only, and the fallback when the Android bridge
@@ -406,8 +622,28 @@ function fetchAudio(text: string, voice: string, rate: number): Promise<string> 
   const hit = audioCache.get(key);
   if (hit) return hit.p;
   if (!onlineFetch) return Promise.reject(new Error('no fetcher'));
+  const t0 = Date.now();
   const entry: CachedAudio = { p: onlineFetch(text, voice, rate), chars: 0 };
   audioCache.set(key, entry);
+  // A request that never answers is the other half of the blind spot: the
+  // retry budget only counts rejections, and a promise that never settles is
+  // not one. Watched per *request*, not per await, so a prefetch and the pump
+  // waiting on the same promise report it once.
+  const stopWatch = watchPending(
+    '取音未返回',
+    FETCH_WATCH_MS,
+    FETCH_SAMPLE_MS,
+    FETCH_SAMPLES_MAX,
+    (n) => ({
+      // Any request still open after ten seconds is worth knowing about, slow
+      // network or not — the reader is waiting on it either way.
+      stuck: true,
+      detail:
+        `第 ${n} 次采样 · 已 ${Date.now() - t0}ms · ${text.length}字 · ${voice} · 语速 ${rate}` +
+        ` · 缓存项 ${audioCache.size}`,
+    }),
+  );
+  entry.p.then(stopWatch, stopWatch);
   entry.p.then(
     (url) => {
       // Weighed once the payload exists: a promise is not what fills the heap.
@@ -462,26 +698,36 @@ export class OnlinePlayer {
   private async pump() {
     if (this.running || this.stopped) return;
     this.running = true;
-    // Two failures in a row means the network or the voice is gone, not a
+    // Three failures in a row means the network or the voice is gone, not a
     // single hiccup. Walking the rest of the queue would then emit one error
     // per sentence — a toast storm that fixes nothing, so the player gives up
-    // after the second miss and the reader tells the user once.
+    // after the third miss and the reader tells the user once.
+    //
+    // Three, not two, and with a pause between them: the failure this used to
+    // hit most often was one reset handshake (see internal/netx), which is gone
+    // by the next attempt. Giving up on the second miss turned a two-second
+    // network stutter into "the online voice broke".
     let misses = 0;
     while (this.queue.length > 0 && !this.stopped) {
-      const item = this.queue.shift()!;
+      // Peeked, not shifted: a missed sentence is retried where it stands.
+      // Dropping it meant the reader heard the next sentence with a hole in
+      // between and was never told which one it lost.
+      const item = this.queue[0];
       const hit = audioCache.has(audioKey(item.text, this.voice, this.rate));
       const t0 = Date.now();
       let url: string;
       try {
         url = await fetchAudio(item.text, this.voice, this.rate);
       } catch {
-        if (++misses >= 2) {
+        if (++misses >= 3) {
           this.stop();
           sink?.({ type: 'error', sid: item.sid, code: 'online_failed' });
           break;
         }
+        await new Promise((r) => setTimeout(r, 400 * misses));
         continue;
       }
+      this.queue.shift();
       const fetchMs = Date.now() - t0;
       misses = 0;
       if (this.stopped) break;
@@ -550,9 +796,26 @@ export class OnlinePlayer {
     const a = this.el;
     return new Promise((resolve, reject) => {
       let settled = false;
+      // 0 = play() still pending, 1 = resolved, -1 = rejected. This one flag
+      // is what the diagnostics exist for: a sentence that never answers has to
+      // say whether the promise came back, because "the pipeline never started"
+      // and "it started and then went quiet" are different repairs.
+      let played = 0;
+      let playedAt = 0;
+      let lastT = 0;
+      let stopWatch: () => void = () => {};
+      const t0 = Date.now();
+      const events: string[] = [];
+      const onEvent = (e: Event) => {
+        if (events.length < 16) events.push(`${e.type}@${Date.now() - t0}`);
+      };
       const finish = (err?: Error) => {
         if (settled) return;
         settled = true;
+        stopWatch();
+        // The element is reused for the whole session, so a listener left
+        // behind here is one that fires for every later sentence.
+        for (const name of WATCHED_EVENTS) a.removeEventListener(name, onEvent);
         this.settle = null;
         a.onended = null;
         a.onerror = null;
@@ -562,9 +825,59 @@ export class OnlinePlayer {
       this.settle = () => finish();
       a.onended = () => finish();
       a.onerror = () => finish(new Error('audio'));
+      for (const name of WATCHED_EVENTS) a.addEventListener(name, onEvent);
       sink?.({ type: 'start', sid });
-      a.src = url;
-      a.play().catch((e) => finish(e instanceof Error ? e : new Error('play')));
+      try {
+        a.src = url;
+        const p = a.play();
+        p.then(
+          () => {
+            played = 1;
+            playedAt = Date.now() - t0;
+          },
+          () => {
+            played = -1;
+            playedAt = Date.now() - t0;
+          },
+        );
+        p.catch((e) => finish(e instanceof Error ? e : new Error('play')));
+        stopWatch = watchPending(
+          '播放未结束',
+          PLAY_WATCH_MS,
+          PLAY_SAMPLE_MS,
+          PLAY_SAMPLES_MAX,
+          (n) => {
+            const t = a.currentTime;
+            // Nothing moving is what "stuck" means: the promise is still
+            // pending, or the element is paused, errored, or not advancing.
+            // A long sentence that keeps advancing is only slow.
+            const stuck = played === 0 || a.paused || !!a.error || !(t > lastT);
+            lastT = t;
+            const state =
+              played === 0
+                ? 'play() 未 settle'
+                : played > 0
+                  ? `play() 已 resolve@${playedAt}ms`
+                  : `play() 已 reject@${playedAt}ms`;
+            const err = a.error ? ` · error=${a.error.code}` : '';
+            const dur = Number.isFinite(a.duration) ? `${a.duration.toFixed(2)}s` : '未知';
+            return {
+              stuck,
+              detail:
+                `句 ${sid} · 第 ${n} 次采样 · 已 ${Date.now() - t0}ms · ${state}` +
+                ` · paused=${a.paused} ended=${a.ended} · t=${t.toFixed(2)}/${dur}` +
+                ` · readyState=${a.readyState} networkState=${a.networkState}${err}` +
+                ` · src=${url.length}字 · 可见=${document.visibilityState}` +
+                ` · 事件[${events.join(',') || '无'}]`,
+            };
+          },
+        );
+      } catch (e) {
+        // A synchronous throw from play() rejects this promise exactly as it
+        // did before; routing it through finish() also takes the watchers with
+        // it, instead of leaving them sampling a sentence nobody is waiting on.
+        finish(e instanceof Error ? e : new Error('play'));
+      }
     });
   }
 

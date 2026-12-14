@@ -16,7 +16,7 @@ import { toast, toastError } from '../toast';
  * written while the reader was doing something else, and a list that reorders
  * itself under a thumb is worse than a button.
  */
-type CatFilter = '' | 'ai' | 'ui' | 'nav' | 'tts';
+type CatFilter = '' | 'ai' | 'ui' | 'nav' | 'tts' | 'reader';
 type LevelFilter = '' | 'warn';
 
 const CATS: { id: CatFilter; label: string }[] = [
@@ -28,6 +28,9 @@ const CATS: { id: CatFilter; label: string }[] = [
   // chip because that is the one category the reader scrolls back through to
   // decide whether the reading keeps stalling.
   { id: 'tts', label: '听书' },
+  // 阅读: page writes, outline jumps and the long tasks that look like a freeze.
+  // The heartbeat is in the file only and never reaches this list.
+  { id: 'reader', label: '阅读' },
 ];
 
 export default function Logs() {
@@ -142,7 +145,7 @@ export default function Logs() {
 
   return (
     <div className="page logs-page">
-      <SubHeader title="诊断日志">
+      <SubHeader title="诊断日志" backTo="/settings">
         <button className="btn sm" onClick={() => void load()} disabled={busy}>
           刷新
         </button>

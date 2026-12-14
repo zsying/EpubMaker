@@ -9,11 +9,19 @@ import SubHeader from '../components/SubHeader';
  * into the library. The page is a switch plus a live view of the address and
  * the transfer counters; leaving the page does NOT stop the server — a
  * transfer outlives a bit of navigation, and the app's death stops it anyway.
+ *
+ * The whole page is one screen. It used to be a tall hero (orb, state,
+ * three-line explanation, full-width button) above a second card holding the
+ * QR, and a third row of stat boxes below that: the counters fell off the fold
+ * on a 360×758 phone, and the same sentence about being on the same Wi-Fi was
+ * printed twice. Now the running state is a status bar, the QR, the address
+ * and one line of help; each fact is said once.
  */
 export default function WifiShare() {
   const [status, setStatus] = useState<WifiShareStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [qr, setQr] = useState('');
+  const [qrFailed, setQrFailed] = useState(false);
   const pollRef = useRef<number | null>(null);
 
   async function refresh() {
@@ -47,15 +55,24 @@ export default function WifiShare() {
   useEffect(() => {
     if (!status?.url) {
       setQr('');
+      setQrFailed(false);
       return;
     }
     let alive = true;
+    // A new address must not sit under the previous address's code, so the
+    // skeleton goes back on until this one is drawn.
+    setQr('');
+    setQrFailed(false);
     import('qrcode')
       .then((QRCode) => QRCode.toDataURL(status.url, { width: 320, margin: 1 }))
       .then((url) => {
         if (alive) setQr(url);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Say so instead of pulsing a skeleton forever: the address below is
+        // the same thing by hand, and it must not look broken.
+        if (alive) setQrFailed(true);
+      });
     return () => {
       alive = false;
     };
@@ -88,56 +105,39 @@ export default function WifiShare() {
     }
   }
 
+  const copyIcon = (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="9" y="9" width="11" height="11" rx="2" stroke="currentColor" strokeWidth="1.8" />
+      <path
+        d="M5 15V6a2 2 0 0 1 2-2h9"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+
   return (
     <div className="page wifi-page">
-      <SubHeader title="Wi-Fi 传书" />
+      <SubHeader title="Wi-Fi 传书" backTo="/me" />
 
-      <div className="wifi-hero">
-        <div className={`wifi-orb${running ? ' on' : ''}`}>
-          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path
-              d="M2.5 9.5C8 4.5 16 4.5 21.5 9.5M5.5 13C9.5 9.7 14.5 9.7 18.5 13M8.6 16.4c2-1.7 4.8-1.7 6.8 0M12 19.6h.01"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-            />
-          </svg>
-        </div>
-        <div className={`wifi-state${running ? ' on' : ''}`}>
-          <i className="wifi-dot" aria-hidden="true" />
-          {running ? '传书中' : '未开启'}
-        </div>
-        <p className="wifi-desc">
-          在同一 Wi-Fi 下，用电脑浏览器打开下方地址（或扫码），即可把 EPUB
-          文件推送到本书架。传输不经过任何服务器。
-        </p>
+      {running ? (
+        <div className="wifi-card wifi-on">
+          <div className="wifi-bar">
+            <span className="wifi-state on">
+              <i className="wifi-dot" aria-hidden="true" />
+              传书中
+            </span>
+            <button
+              type="button"
+              className="btn wifi-stop"
+              disabled={busy}
+              onClick={() => void toggle()}
+            >
+              {busy ? '停止中…' : '停止'}
+            </button>
+          </div>
 
-        <button
-          type="button"
-          className={`btn wifi-toggle${running ? ' on' : ''}`}
-          disabled={busy}
-          onClick={() => void toggle()}
-        >
-          {running ? (
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <rect x="6" y="6" width="12" height="12" rx="2.5" />
-            </svg>
-          ) : (
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path
-                d="M12 3v8M6.3 6.5a8 8 0 1 0 11.4 0"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </svg>
-          )}
-          {busy ? '切换中…' : running ? '停止传书' : '开启传书'}
-        </button>
-      </div>
-
-      {running && (
-        <div className="wifi-live">
           <div className="wifi-qr-card">
             <img
               className="wifi-qr"
@@ -146,7 +146,12 @@ export default function WifiShare() {
               style={{ opacity: qr ? 1 : 0 }}
             />
             {!qr && <div className="wifi-qr-loading" />}
-            <div className="wifi-qr-label">电脑浏览器扫码打开</div>
+          </div>
+
+          <div className={`wifi-qr-label${qrFailed ? ' failed' : ''}`}>
+            {qrFailed
+              ? '二维码生成失败，请直接打开下面的地址'
+              : '用电脑浏览器扫码，或直接打开下面的地址'}
           </div>
 
           <button
@@ -156,46 +161,59 @@ export default function WifiShare() {
             title="点击复制"
           >
             {status.url}
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect
-                x="9"
-                y="9"
-                width="11"
-                height="11"
-                rx="2"
-                stroke="currentColor"
-                strokeWidth="1.8"
-              />
+            {copyIcon}
+          </button>
+
+          <p className="wifi-hint">手机与电脑要在同一 Wi-Fi；传完可以退出本页。</p>
+        </div>
+      ) : (
+        <div className="wifi-card wifi-off">
+          <div className="wifi-orb">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
-                d="M5 15V6a2 2 0 0 1 2-2h9"
+                d="M2.5 9.5C8 4.5 16 4.5 21.5 9.5M5.5 13C9.5 9.7 14.5 9.7 18.5 13M8.6 16.4c2-1.7 4.8-1.7 6.8 0M12 19.6h.01"
                 stroke="currentColor"
                 strokeWidth="1.8"
                 strokeLinecap="round"
               />
             </svg>
-          </button>
-          <div className="wifi-hint">
-            手机与电脑需连接同一 Wi-Fi；传输期间请保持本页在后台运行。
           </div>
+          <div className="wifi-title">把电脑上的 EPUB 传进来</div>
+          <p className="wifi-desc">
+            开启后，同一 Wi-Fi 下的电脑打开地址就能上传，文件直接进书架，不经过服务器。
+          </p>
+          <button
+            type="button"
+            className="btn primary wifi-toggle"
+            disabled={busy}
+            onClick={() => void toggle()}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M12 3v8M6.3 6.5a8 8 0 1 0 11.4 0"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+            {busy ? '开启中…' : '开启传书'}
+          </button>
         </div>
       )}
 
       {running && (
         <div className="wifi-stats">
-          <div className="wifi-stat">
-            <strong>{status.imports}</strong>
-            <span>已导入</span>
-          </div>
-          <div className="wifi-stat">
-            <strong>{status.duplicates}</strong>
-            <span>重复跳过</span>
-          </div>
-          <div className="wifi-stat">
-            <strong>{failures.length}</strong>
-            <span>失败</span>
-          </div>
+          <span className="wifi-stat">
+            <strong>{status.imports}</strong>已导入
+          </span>
+          <span className="wifi-stat">
+            <strong>{status.duplicates}</strong>重复跳过
+          </span>
+          <span className="wifi-stat">
+            <strong>{failures.length}</strong>失败
+          </span>
           {status.lastImportUnix ? (
-            <div className="wifi-stat">
+            <span className="wifi-stat">
               <strong>
                 {new Date(status.lastImportUnix * 1000).toLocaleTimeString('zh-CN', {
                   hour: '2-digit',
@@ -203,8 +221,8 @@ export default function WifiShare() {
                   hour12: false,
                 })}
               </strong>
-              <span>最近导入</span>
-            </div>
+              最近
+            </span>
           ) : null}
         </div>
       )}

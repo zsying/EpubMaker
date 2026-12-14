@@ -251,7 +251,11 @@ P1 排在 P3 前面的理由：iOS 上每个"能不能"的问题（长按能不�
 - [ ] 长按取词 / 选区工具栏：位置在视口内，不被系统菜单抢（E2）
 - [ ] 翻页：横向 swipe 生效、边缘不触发系统手势、无橡皮筋（E3、E4）
 - [ ] 键盘：查词卡/批注浮层跟着键盘走，正文不重排（E5、ADR-17）
-- [ ] 安全区：底部工具行不被 home indicator / 手势条盖住
+- [ ] 安全区：底部工具行不被 home indicator / 手势条盖住，顶部内容不被状态栏压住。
+      **现状（2026-11-01 实测）：20 处 `env()` 恒为 0** —— 宿主还不是 edge-to-edge
+      （Android 12 上 `innerHeight` 758 = `screen.height` 800 − 状态栏 42），viewport
+      也没声明 `cover`。要开之前先读完 ADR-44 的前置条件，验收用
+      `D:\tmp\epub-verify\shot-inset.cjs` + `probe-edges.cjs`
 - [ ] 滚动条不露出；横向行能拖到屏幕边缘（E8）
 - [ ] 深色/浅色跟随系统
 - [ ] 后台/锁屏：正在做的事（传书、导出）有明确的中断行为（H6）
@@ -267,12 +271,12 @@ P1 排在 P3 前面的理由：iOS 上每个"能不能"的问题（长按能不�
 
 1. **不许为了某个平台的显示效果改渲染文本**（删软连字符、内联注音、插节点）。offset 的语义是
    "当前渲染文本的第 N 个字符"，一改，所有历史标注/进度/书签订位整体错位且无法迁移。
-2. **不许用 `maxTouchPoints` 判触摸**，只有 `pointer: coarse`（AGENTS.md 5b）。
+2. **不许用 `maxTouchPoints` 判触摸**，只有 `pointer: coarse`（AGENTS.md 红线 11）。
 3. **不许开 `NSAllowsArbitraryLoads`**：本地模型用 `NSAllowsLocalNetworking` 就够，
    前者会在审核时被追问用途。
 4. **不许为 iOS 单独出一份 bundle**：一份 `web/dist` 进所有宿主，是成本可控的前提。
 5. **mock 不许进二进制**：验证完必须重新 `npm run build` + `sync-frontend-dist.js`。
-6. **不许把 `100vh` / `innerHeight` 直接当尺寸源**，只用 `readViewport()`（AGENTS.md 5e）。
+6. **不许把 `100vh` / `innerHeight` 直接当尺寸源**，只用 `readViewport()`（AGENTS.md 红线 15）。
 7. **不许为某个平台改 `Backend` 方法签名**：它是前端唯一的契约。
 
 ## 附录 A 证据索引
@@ -288,7 +292,7 @@ P1 排在 P3 前面的理由：iOS 上每个"能不能"的问题（长按能不�
 | iOS 页面 URL 是 `wails://localhost` | 同上 `pkg/application/webview_window_ios.m:506` |
 | Android 页面 URL 是 `https://wails.localhost` | 同上 `pkg/application/application_android.go:958` |
 | Android 宿主 = Wails 模板 + 定制 | `app/README-mobile.md` |
-| 触摸语义、分页不变量 | `AGENTS.md` 5b–5f；`docs/decisions.md` ADR-3 / ADR-18 / ADR-21 |
+| 触摸语义、分页不变量 | `AGENTS.md` 红线 11–16；`docs/decisions.md` ADR-3 / ADR-18 / ADR-21 |
 
 ## 附录 B 名词
 

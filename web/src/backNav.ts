@@ -23,6 +23,12 @@ import { useEffect, useRef } from 'react';
  * 2. Some jumps must not be fully reversible: deliberate exits and mode
  *    switches use navigate(..., { replace: true }) so "back" never resurrects
  *    a page the reader left on purpose.
+ * 3. A page with nothing behind it is not necessarily a page with nothing
+ *    above it. Android restores a reclaimed app by loading the last URL
+ *    directly, and the router then boots on that URL with idx 0 — two levels
+ *    deep, but with an empty stack. The page declares its own parent
+ *    (`setUpTarget`, same value as its chevron uses) and back goes there; only
+ *    the four tab roots let the host leave the app.
  *
  * A page that keeps its own levels in React state instead of the URL gets a
  * gesture that skips all of them: the only entry to pop is the page itself.
@@ -163,6 +169,23 @@ export function clearBackClosers() {
   leaving = 0;
 }
 
+/** Where "up" goes for the page on screen, when there is nothing behind it.
+ *
+ * Registered by the page itself — `SubHeader` already knows the answer (its
+ * chevron uses the same value), so the gesture and the button cannot drift.
+ * `null` means the page did not declare one. */
+let upTarget: string | null = null;
+
+/** Declares where a back press goes when the page has no history behind it.
+ * Call with the page's own parent; `null` clears it. */
+export function setUpTarget(path: string | null) {
+  upTarget = path;
+}
+
+/** The four destinations the tab bar switches between. There is no level above
+ * them, so back there really does mean "leave the app". */
+const TAB_ROOTS = new Set(['/', '/vocab', '/ai', '/me']);
+
 /** Closes everything open so the page can be left in a single press.
  *
  * The reader's own 返回 must work with a word card on screen — quietly doing
@@ -201,6 +224,14 @@ export function installBackGuard() {
   // sentinel, and the guard below turns that pop into "close the newest
   // overlay" while hiding it from the router. Two paths would drift.
   (window as unknown as { __wailsBack?: () => boolean }).__wailsBack = () => {
+    // An open overlay owns a sentinel entry above the page entry, and popping
+    // it closes that overlay. That is a real step back even at the root of the
+    // router stack (the shelf), where the idx test below would answer "nothing
+    // is behind me" and the host would leave the app with a sheet on screen.
+    if (liveSentinel()) {
+      history.back();
+      return true;
+    }
     const st = history.state as { idx?: number } | null;
     const idx = typeof st?.idx === 'number' ? st.idx : -1;
     // React-router's idx is the number of entries it pushed above the root, so
@@ -208,8 +239,20 @@ export function installBackGuard() {
     // not push (a cold start on a deep link) has no idx; history.length is the
     // coarse but honest fallback there.
     const canGoBack = idx >= 0 ? idx > 0 : history.length > 1;
-    if (!canGoBack) return false;
-    history.back();
+    if (canGoBack) {
+      history.back();
+      return true;
+    }
+    // Nothing behind — but that is not the same as "nowhere to go". Android
+    // restores a reclaimed app by loading the last URL directly: the router
+    // then boots on, say, /llm with idx 0, and the swipe used to answer
+    // "再按一次退出" from two levels inside the app. A stacked page still has a
+    // level above it, so go there. Only the tab roots fall through to the exit
+    // prompt, which is what Android does at the top of a stack anyway.
+    const up = upTarget ?? (TAB_ROOTS.has(location.pathname) ? null : '/');
+    const goUp = (window as unknown as { __wailsGoUp?: (to: string) => void }).__wailsGoUp;
+    if (!up || !goUp) return false;
+    goUp(up);
     return true;
   };
   // A page must never be stacked on top of the sentinel: it would bury it, and

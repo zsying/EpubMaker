@@ -75,13 +75,18 @@ export const DEFAULT_MODE: ReadMode = 'paged';
  *
  * 30% is the value this reader shipped with (`stride * 0.3`, floored at 48 px
  * and capped at 160 px), so 标准 keeps every existing reader's muscle memory
- * untouched; the other two levels scale the fraction and, with it, the floor
- * and the cap — scaling only the fraction would let the 160 px cap swallow the
+ * untouched; every other level scales the fraction and, with it, the floor and
+ * the cap — scaling only the fraction would let the 160 px cap swallow the
  * difference on a wide desktop spread.
+ *
+ * 极灵敏 (8%) is for a thumb that turns pages with a short flick rather than a
+ * drag: on a 390 px phone the whole journey is 32 px, which is still well past
+ * the 12 px dead zone that decides "this is a drag at all", so a tap cannot turn
+ * a page by accident — only a deliberate sideways movement can.
  */
 export const TURN_SENSITIVITY_KEY = 'epubmaker.turnSensitivity';
 
-export type TurnSensitivity = 'light' | 'normal' | 'firm';
+export type TurnSensitivity = 'feather' | 'light' | 'normal' | 'firm';
 
 /** `pct` is the share of one spread's width; the multiplier derives from it. */
 export const TURN_SENSITIVITY_LEVELS: Array<{
@@ -89,6 +94,7 @@ export const TURN_SENSITIVITY_LEVELS: Array<{
   label: string;
   pct: number;
 }> = [
+  { id: 'feather', label: '极灵敏', pct: 8 },
   { id: 'light', label: '灵敏', pct: 15 },
   { id: 'normal', label: '标准', pct: 30 },
   { id: 'firm', label: '稳重', pct: 50 },
@@ -145,4 +151,55 @@ export function turnThresholds(
  * EPUB embeds, otherwise the choice silently does nothing for most books. */
 export function fontOverrideEnabled(): boolean {
   return localStorage.getItem(FONT_OVERRIDE_KEY) !== '0';
+}
+
+/**
+ * Tapping the left or right edge of the page turns it (paged mode only).
+ *
+ * ADR-43 removed tap-to-turn because a zone wide enough to hit is a zone that
+ * eats the first characters of every line: the only honest geometry on a phone
+ * was the 22px text margin. That trade-off has not changed — what changed is
+ * who owns the decision. This is a switch, so a reader who turns it on has said
+ * "I would rather tap than drag", and the cost (a tap on a word inside the
+ * strip turns the page; a press still selects it) is his to accept.
+ *
+ * Off by default, and that is the whole point: `dictmiss` went red the moment
+ * this shipped on — it picks a word near the left margin, and the tap turned the
+ * page instead of opening the card. A reader who never asked for tap zones must
+ * not lose the edge of every line to them. The switch is on the Aa sheet's first
+ * screen and on Me→设置, so asking for it costs one tap, once.
+ */
+export const TAP_TURN_KEY = 'epubmaker.tapTurn';
+
+/**
+ * Share of ONE page's width on each side. Measured per page, not per spread,
+ * so a two-page view keeps the same physical target as a one-page view — the
+ * reader aims at the edge of the paper, not at a percentage of the window.
+ *
+ * 18% is 65px on a 360px phone: comfortably above the ~44px a thumb needs,
+ * and narrow enough that the middle 64% still opens the chrome. Wider (the
+ * quarter 微信读书 uses) starts swallowing whole lines of a 4-char-wide column.
+ */
+export const TAP_TURN_PCT = 18;
+
+/** Only '1' turns it on; absent means off, which is what a fresh install gets. */
+export function tapTurnEnabled(): boolean {
+  return localStorage.getItem(TAP_TURN_KEY) === '1';
+}
+
+/**
+ * 听书 holds the screen on while it is playing.
+ *
+ * On by default, because the alternative is what the phone does on its own: the
+ * screen goes off, the WebView is frozen, and the reading stops — silently, and
+ * only ever after the reader has stopped watching. The cost is real (an OLED
+ * screen lit for an hour is not free) but it is the cost of the feature the
+ * reader asked for by starting a session; `'0'` is there for pocket listening,
+ * where the screen is wasted and the phone's engine — which keeps its queue
+ * natively — is the right choice anyway.
+ */
+export const KEEP_AWAKE_KEY = 'epubmaker.listen.keepAwake';
+
+export function keepAwakeEnabled(): boolean {
+  return localStorage.getItem(KEEP_AWAKE_KEY) !== '0';
 }

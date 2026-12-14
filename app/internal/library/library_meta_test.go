@@ -3,6 +3,7 @@ package library
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"epubmaker-desktop/internal/db"
 	"epubmaker-desktop/internal/epub"
+	"epubmaker-desktop/internal/storage"
 )
 
 // TestMain pins EPUBMAKER_HOME at a temp dir so db.Open() builds a throwaway
@@ -195,6 +197,61 @@ func TestListProgressPercent(t *testing.T) {
 	}
 	if _, ok := byBook["bk-fresh"]; ok {
 		t.Fatalf("unopened book should be absent, got %v", byBook["bk-fresh"])
+	}
+}
+
+// A reader who reached the last page of the last chapter has finished the
+// book. The shelf used to report chapterIndex/chapterCount, so a 13-chapter
+// book stopped at 12/13 = 92% no matter how far into the final chapter the
+// reader actually got.
+func TestListProgressFinishesOnTheLastPage(t *testing.T) {
+	resetLibraryTables(t)
+
+	const bookID = "bk-final-page"
+	insertBookRow(t, bookID, "Final Page")
+	const chapterCount = 13
+	var lastID string
+	for i := 0; i < chapterCount; i++ {
+		id := fmt.Sprintf("fp-%02d", i)
+		insertChapterRow(t, bookID, id, i)
+		if i == chapterCount-1 {
+			lastID = id
+			// 1000 characters of body text. The saved offset is the FIRST
+			// character of the last of 7 pages, which is how the reader
+			// records a page it has just turned to.
+			body := "<html><body><p>" + strings.Repeat("字", 1000) + "</p></body></html>"
+			if err := storage.WriteContent(bookID, "ch"+id+".xhtml", []byte(body)); err != nil {
+				t.Fatalf("write chapter: %v", err)
+			}
+		}
+	}
+	d, err := db.Open()
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	if _, err := d.Exec(
+		`INSERT INTO reading_progress (book_id, chapter_id, page_index, page_count, position_offset, updated_at)
+		 VALUES (?,?,?,?,?,?)`,
+		bookID, lastID, 0, 7, 870, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatalf("insert progress: %v", err)
+	}
+
+	got, err := ListProgress()
+	if err != nil {
+		t.Fatalf("ListProgress: %v", err)
+	}
+	var pct float64
+	found := false
+	for _, p := range got {
+		if p.BookID == bookID {
+			pct, found = p.Percent, true
+		}
+	}
+	if !found {
+		t.Fatal("finished book has no shelf progress")
+	}
+	if pct < 0.995 {
+		t.Fatalf("shelf progress after the last page = %.4f, want 1.0", pct)
 	}
 }
 

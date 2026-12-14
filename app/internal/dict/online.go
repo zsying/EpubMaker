@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"epubmaker-desktop/internal/netx"
 )
 
 // The local ECDICT dictionary is 153k–770k entries depending on the build, and
@@ -271,6 +273,11 @@ func fetchFreeDictionary(ctx context.Context, word string) (*Online, error) {
 
 /* --------------------------------- http --------------------------------- */
 
+// client is shared: these are one-shot lookups to public APIs, and a transport
+// per call would be a handshake per word. It comes from netx so the dial prefers
+// IPv4 — a lookup that never returns is otherwise reported as "查不到这个词".
+var client = &http.Client{Transport: netx.Transport(false)}
+
 // getJSON performs one GET and returns at most max bytes of the body. Every
 // request is bounded on its own as well as by the caller's context: a hung
 // public API must never make the notebook hang with it.
@@ -285,7 +292,7 @@ func getJSON(ctx context.Context, rawURL string, max int64) ([]byte, error) {
 	req.Header.Set("User-Agent", browserUA)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

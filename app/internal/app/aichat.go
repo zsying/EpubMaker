@@ -68,7 +68,7 @@ func chatSystemFor(promptID string, cfg ai.Config) string {
 // returned — a conversation row that failed to write must not fail the answer
 // the reader is already looking at.
 func recordConversation(origin, title, kind, system, user, answer string) string {
-	key := aicache.Key(kind, system+"\n"+user)
+	key := cacheKey(kind, system, user)
 	if c, err := aichat.ByCacheKey(key); err == nil && c != nil {
 		return c.ID
 	}
@@ -197,10 +197,51 @@ type AIChatTurn struct {
 }
 
 // AIChatSend continues a conversation (or starts a manual one when id is
-// empty). The whole stored transcript goes back to the provider — that is
-// what "continue" means: the model answers with the context it was originally
-// given, not a fresh guess.
+// empty). The stored transcript goes back to the provider — that is what
+// "continue" means: the model answers with the context it was originally
+// given, not a fresh guess — old exchanges are dropped when they no longer
+// fit the model's window (see fitTranscript).
 //
+// fitTranscript drops the oldest exchanges until a wire transcript fits the
+// model's input budget. The leading system messages are pinned — without the
+// prompt that shaped the earlier answers, a continuation is a different
+// conversation — and the last message (the question just asked) is pinned
+// too. Old turns go in pairs so a question never loses its answer (or an
+// answer its question) half-way. A grounded conversation's first user turn
+// can carry a whole chapter's text; dropping that pair first is exactly what
+// a 4K local model needs.
+func fitTranscript(msgs []ai.Message, budget int) ([]ai.Message, int) {
+	pinned := 0
+	for pinned < len(msgs) && msgs[pinned].Role == aichat.RoleSystem {
+		pinned++
+	}
+	last := len(msgs) - 1
+	if last < pinned {
+		return msgs, 0
+	}
+	start := pinned
+	for start < last {
+		probe := make([]ai.Message, 0, pinned+len(msgs)-start)
+		probe = append(probe, msgs[:pinned]...)
+		probe = append(probe, msgs[start:]...)
+		if ai.TranscriptTokens(probe) <= budget {
+			break
+		}
+		step := 2
+		if last-start < 2 {
+			step = 1
+		}
+		start += step
+		if start > last {
+			start = last
+		}
+	}
+	kept := make([]ai.Message, 0, pinned+len(msgs)-start)
+	kept = append(kept, msgs[:pinned]...)
+	kept = append(kept, msgs[start:]...)
+	return kept, start - pinned
+}
+
 // promptID only matters when a conversation is being created: it names a
 // library prompt to open the transcript with. A conversation that already
 // exists keeps the system prompt it was born with — that is the prompt its
@@ -231,7 +272,8 @@ func (b *Backend) AIChatSend(conversationID, text, promptID string) (*AIChatTurn
 
 	var conv *aichat.Conversation
 	var opening *aichat.Message
-	if conversationID == "" {
+	created := conversationID == ""
+	if created {
 		conv = &aichat.Conversation{Title: aichat.TitleOf(text), Origin: aichat.OriginManual}
 		if err := aichat.Create(conv, []aichat.Message{{Role: aichat.RoleSystem, Content: chatSystemFor(promptID, cfg)}}); err != nil {
 			return nil, err
@@ -253,10 +295,6 @@ func (b *Backend) AIChatSend(conversationID, text, promptID string) (*AIChatTurn
 	if err != nil {
 		return nil, err
 	}
-	userMsg, err := aichat.Append(conv.ID, aichat.RoleUser, text)
-	if err != nil {
-		return nil, err
-	}
 
 	// The wire transcript: the stored system prompt (every conversation has
 	// one — the grounded kinds store their own, manual chats got it above)
@@ -269,14 +307,40 @@ func (b *Backend) AIChatSend(conversationID, text, promptID string) (*AIChatTurn
 	}
 	msgs = append(msgs, ai.Message{Role: aichat.RoleUser, Content: text})
 
-	logx.Event(logx.LevelInfo, "ai", "继续对话",
-		"conversation", conv.ID, "origin", conv.Origin, "messages", itoa(len(msgs)))
+	window := cfg.ContextWindow()
+	budget := ai.InputBudgetFor(window)
+	kept, dropped := fitTranscript(msgs, budget)
+	if ai.TranscriptTokens(kept) > budget {
+		// Even the system prompt plus the question cannot fit. Sending it
+		// would only produce a provider 400 naming a window the reader
+		// cannot see; say which number to change, and say it BEFORE the
+		// question is stored so a retry does not stack a second copy. A
+		// conversation created for this one question goes with it: leaving
+		// an empty row behind would show up as a dead chat in the list.
+		if created {
+			_ = aichat.Delete(conv.ID)
+		}
+		return nil, fmt.Errorf("消息过长，超出当前配置的上下文长度（%d tokens）。请缩短消息，或在接口设置里把上下文长度改成模型的实际值", window)
+	}
+	if dropped > 0 {
+		logx.Event(logx.LevelInfo, "ai", "裁剪对话历史",
+			"conversation", conv.ID, "window", itoa(window),
+			"dropped", itoa(dropped), "tokens", itoa(ai.TranscriptTokens(kept)))
+	}
 
-	reply, err := aiAskMsgs(context.Background(), cfg, msgs)
+	userMsg, err := aichat.Append(conv.ID, aichat.RoleUser, text)
+	if err != nil {
+		return nil, err
+	}
+
+	logx.Event(logx.LevelInfo, "ai", "继续对话",
+		"conversation", conv.ID, "origin", conv.Origin, "messages", itoa(len(kept)))
+
+	reply, err := aiAskMsgs(context.Background(), cfg, kept)
 	if err != nil {
 		_ = aichat.DeleteMessage(userMsg.ID)
 		logx.Event(logx.LevelWarn, "ai", "继续对话失败", "conversation", conv.ID, "error", err.Error())
-		return nil, fmt.Errorf("AI 请求失败：%w", err)
+		return nil, aiRequestError(err)
 	}
 	ans := aiAnswer{
 		Text:           strings.TrimSpace(reply.Content),
@@ -308,7 +372,7 @@ func (b *Backend) AIExplainCached(word, sentence string) (*ExplainResult, error)
 		return nil, nil
 	}
 	system, user := explainPrompt(word, sentence)
-	key := aicache.Key("explain", system+"\n"+user)
+	key := cacheKey("explain", system, user)
 	e, err := aicache.Get(key)
 	if err != nil || e == nil || e.Response == "" {
 		return nil, nil

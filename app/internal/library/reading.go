@@ -2,8 +2,13 @@ package library
 
 import (
 	"database/sql"
+	stdhtml "html"
+	"regexp"
+	"unicode/utf8"
 
 	"epubmaker-desktop/internal/db"
+	"epubmaker-desktop/internal/html"
+	"epubmaker-desktop/internal/storage"
 )
 
 /* ----------------------------- types ----------------------------- */
@@ -59,34 +64,41 @@ type BookProgress struct {
 }
 
 // ListProgress joins every saved reading position with its chapter index and
-// the book's chapter count. The fraction is idx/count: a reader parked on the
-// second chapter of ten shows exactly the 10% the shelf displays.
+// the book's chapter count. The fraction is idx/count plus the part of that
+// chapter already read: a reader parked on the second chapter of ten shows
+// 10%, and a reader on the last page of the last chapter shows 100%.
 func ListProgress() ([]BookProgress, error) {
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
 	}
+	// Same rule as the bookmark and annotation lists: a cross-book view does
+	// not show a locked shelf. This one used to join straight through and hand
+	// back a book id plus its percentage — on a shelf of one, that is the book.
+	frag, fargs := notLockedSQL("b.shelf_id")
 	rows, err := d.Query(`
-		SELECT rp.book_id, c.idx,
+		SELECT rp.book_id, c.idx, c.href, rp.page_count, rp.position_offset,
 		       (SELECT COUNT(*) FROM chapters c2 WHERE c2.book_id = rp.book_id),
 		       rp.updated_at
 		FROM reading_progress rp
-		JOIN chapters c ON c.id = rp.chapter_id`)
+		JOIN chapters c ON c.id = rp.chapter_id
+		JOIN books b ON b.id = rp.book_id
+		WHERE b.deleted_at IS NULL`+frag, fargs...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []BookProgress{}
 	for rows.Next() {
-		var bookID, updatedAt string
-		var idx, total int
-		if err := rows.Scan(&bookID, &idx, &total, &updatedAt); err != nil {
+		var bookID, href, updatedAt string
+		var idx, pageCount, offset, total int
+		if err := rows.Scan(&bookID, &idx, &href, &pageCount, &offset, &total, &updatedAt); err != nil {
 			return nil, err
 		}
 		if total <= 0 {
 			continue
 		}
-		pct := float64(idx) / float64(total)
+		pct := (float64(idx) + chapterFraction(bookID, href, pageCount, offset)) / float64(total)
 		if pct < 0 {
 			pct = 0
 		} else if pct > 1 {
@@ -97,7 +109,53 @@ func ListProgress() ([]BookProgress, error) {
 	return out, rows.Err()
 }
 
+var (
+	chapterCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+	chapterTagRe     = regexp.MustCompile(`(?s)<[^>]*>`)
+)
+
+// chapterFraction is how far into the saved chapter the reader got, 0..1.
+// The reader stores the first character of the page on screen, so a reader
+// standing on the last of seven pages would otherwise look like they had only
+// reached 86% of that chapter. Turn the character offset into a page number
+// using the chapter's rendered text length — the same "chapters are equally
+// long" estimate the reader uses for its own percentage (ADR-21), carried all
+// the way through the page instead of stopping at the chapter boundary.
+func chapterFraction(bookID, href string, pageCount, offset int) float64 {
+	if pageCount <= 0 || offset <= 0 {
+		return 0
+	}
+	raw, err := storage.ReadContentText(bookID, href)
+	if err != nil {
+		return 0
+	}
+	textLen := renderedTextLength(raw)
+	if textLen <= 0 {
+		return 0
+	}
+	pages := offset*pageCount/textLen + 1
+	if pages < 1 {
+		pages = 1
+	}
+	if pages > pageCount {
+		pages = pageCount
+	}
+	return float64(pages) / float64(pageCount)
+}
+
+// renderedTextLength counts what textContent sees: markup and comments carry
+// no text, entities decode to one character, and whitespace is preserved.
+func renderedTextLength(raw string) int {
+	body := chapterCommentRe.ReplaceAllString(html.ExtractBody(raw), "")
+	body = chapterTagRe.ReplaceAllString(body, "")
+	return utf8.RuneCountInString(stdhtml.UnescapeString(body))
+}
+
 func GetProgress(bookID string) (*ReadingProgress, error) {
+	// Where a locked book was left off is the locked book's data too.
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -116,6 +174,9 @@ func GetProgress(bookID string) (*ReadingProgress, error) {
 }
 
 func SaveProgress(bookID, chapterID string, positionOffset, pageCount int) (*ReadingProgress, error) {
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	if positionOffset < 0 {
 		positionOffset = 0
 	}
@@ -145,6 +206,10 @@ func SaveProgress(bookID, chapterID string, positionOffset, pageCount int) (*Rea
 /* ----------------------------- bookmarks ----------------------------- */
 
 func ListBookmarks(bookID string) ([]Bookmark, error) {
+	// Labels and anchors describe the text a locked shelf is hiding.
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -174,6 +239,9 @@ func ListBookmarks(bookID string) ([]Bookmark, error) {
 // after a request the frontend lost track of) is therefore idempotent without
 // having to ask first, and without a check-then-insert window between them.
 func AddBookmark(bookID, chapterID string, anchor int, label string) (*Bookmark, error) {
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -211,6 +279,10 @@ func bookmarkAt(d *sql.DB, bookID, chapterID string, anchor int) (*Bookmark, err
 }
 
 func DeleteBookmark(id string) error {
+	// Addressed by its own id, but it writes into the shelf it belongs to.
+	if err := requireUnlockedRow("bookmarks", id); err != nil {
+		return err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return err
@@ -222,6 +294,10 @@ func DeleteBookmark(id string) error {
 /* ----------------------------- annotations ----------------------------- */
 
 func ListAnnotations(bookID string) ([]Annotation, error) {
+	// Highlighted text is a quote of what the shelf is hiding.
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -246,6 +322,9 @@ func ListAnnotations(bookID string) ([]Annotation, error) {
 }
 
 func AddAnnotation(bookID, chapterID string, startOffset, endOffset, pageIndex int, text, color, note string) (*Annotation, error) {
+	if err := requireUnlocked(bookID); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -276,6 +355,9 @@ func AddAnnotation(bookID, chapterID string, startOffset, endOffset, pageIndex i
 }
 
 func GetAnnotation(id string) (*Annotation, error) {
+	if err := requireUnlockedRow("annotations", id); err != nil {
+		return nil, err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return nil, err
@@ -292,6 +374,9 @@ func GetAnnotation(id string) (*Annotation, error) {
 }
 
 func UpdateAnnotation(id, color, note string) (*Annotation, error) {
+	if err := requireUnlockedRow("annotations", id); err != nil {
+		return nil, err
+	}
 	if color == "" {
 		color = "yellow"
 	}
@@ -309,6 +394,9 @@ func UpdateAnnotation(id, color, note string) (*Annotation, error) {
 }
 
 func DeleteAnnotation(id string) error {
+	if err := requireUnlockedRow("annotations", id); err != nil {
+		return err
+	}
 	d, err := db.Open()
 	if err != nil {
 		return err

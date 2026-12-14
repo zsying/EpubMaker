@@ -8,20 +8,19 @@ import {
 } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useBackClose } from '../backNav';
-import {
-  api,
-  Book,
-  canShareEpubFile,
-  DictStatus,
-  downloadDataUrl,
-  isDesktopHost,
-  pickEpubFiles,
-  pickImageFile,
-  shareEpubFile,
-  Shelf,
-} from '../api';
+import BookJacket from '../components/BookJacket';
+import { api, Book, DictStatus, isDesktopHost, pickEpubFiles, pickImageFile, Shelf } from '../api';
+import { isTouchPrimary, prefersReducedMotion } from '../device';
+import { exportBookToHost } from '../exportEpub';
 import { canResolveDropPaths, onDroppedFiles } from '../filedrop';
-import { currentShelfId as readShelfId, DEFAULT_SHELF_ID, rememberShelfId } from '../shelfState';
+import {
+  currentShelfId as readShelfId,
+  DEFAULT_SHELF_ID,
+  rememberShelfId,
+  rememberShelfScroll,
+  savedShelfScroll,
+  shelfScrollKey,
+} from '../shelfState';
 import { toast, toastError } from '../toast';
 
 // The shelf survives its own unmount. Opening a book, checking the notebook or
@@ -96,6 +95,23 @@ function sameShelf(a: Book[], b: Book[]): boolean {
   return true;
 }
 
+/**
+ * The author a card should print, or nothing.
+ *
+ * Two different things arrive here as "no author": an empty field, and the
+ * placeholder a converter leaves behind when the file had no `dc:creator`
+ * ("Unknown" out of a calibre export, "N/A" out of a scraped one). Printing
+ * either is worse than printing nothing — the title and the jacket already fill
+ * the card, and "Unknown" reads as a bug rather than as a book without a name on
+ * the cover.
+ */
+const NO_AUTHOR = new Set(['unknown', 'unknown author', 'n/a', 'na', 'null', 'none', '-']);
+
+function authorName(author: string | undefined): string {
+  const a = (author ?? '').trim();
+  return NO_AUTHOR.has(a.toLowerCase()) ? '' : a;
+}
+
 /* ---- shelf ordering + paging (phone) ---- */
 
 const SORT_KEY = 'epubmaker.shelfSort';
@@ -120,11 +136,56 @@ const DEFAULT_DIR: Record<ShelfSort, SortDir> = {
   created: 'desc',
 };
 
+/* ---- shelf density ---- */
+
+/**
+ * How many covers a row holds, or null for 自动.
+ *
+ * Stored as the count itself: an absent key means "never chosen", so a later
+ * change to the shipped layout can reach everyone who never opened the sheet.
+ *
+ * Only the phone layout reads it (`grid.cols-N` in styles.css). The desktop
+ * grid is `auto-fill minmax(210px, 1fr)` — its count follows the window, which
+ * is the right answer there — while a phone has exactly one width, so fitting
+ * more covers on it can only be a decision. A number picked on a 390px screen
+ * must not travel to a 1400px window where it would paint three enormous
+ * covers.
+ */
+const COLS_KEY = 'epubmaker.shelfCols';
+type ShelfCols = 2 | 3 | 4;
+const COLS_OPTIONS: Array<{ id: ShelfCols | null; label: string }> = [
+  { id: null, label: '自动' },
+  { id: 2, label: '2' },
+  { id: 3, label: '3' },
+  { id: 4, label: '4' },
+];
+
+function storedCols(): ShelfCols | null {
+  const v = Number(localStorage.getItem(COLS_KEY));
+  return v === 2 || v === 3 || v === 4 ? v : null;
+}
+
 // How many cards render before the reader has to scroll for more. The backend
 // returns the whole shelf in one query (local SQLite), so paging is purely a
 // rendering budget: 30 covers as base64 data URLs is real decode work, and a
 // phone should not pay it up front.
-const PAGE_SIZE = 12;
+//
+// The budget is a screenful of rows, not a fixed card count. At four covers per
+// row a flat 12 is three rows — under one screen — so the sentinel fires again
+// before the reader has scrolled and the first page loads twice for nothing.
+// Six rows is what fits a 758px phone at every density, and two per row (the
+// default, and what 自动 means) keeps the historical 12.
+const PAGE_ROWS = 6;
+function pageSize(cols: ShelfCols | null): number {
+  return (cols ?? 2) * PAGE_ROWS;
+}
+
+// How long a restored scroll offset is defended after it lands. Closing a book
+// re-sorts the shelf, and the reorder re-inserts every card; for a frame the
+// scroller is empty and the browser clamps its offset to 0. The window only has
+// to outlast that re-render (a couple of hundred ms on a phone), and it is
+// dropped the moment a finger touches the list, so it can never fight a reader.
+const SCROLL_HOLD_MS = 1500;
 
 // How long the card stays pressed before the reader opens. Short enough to read
 // as an acknowledgement of the tap rather than as lag; long enough for the
@@ -142,22 +203,6 @@ const HOLD_CLICK_MS = 200;
 // session; above it the phone has been somewhere else, possibly in someone
 // else's hand.
 const LOCK_AFTER_MS = 5 * 60 * 1000;
-
-// Same rule as the reader: a device whose primary pointer cannot hover is a
-// touch device, and a touchscreen laptop with a mouse stays "desktop".
-function isTouchPrimary(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return false;
-  if (window.matchMedia('(any-pointer: fine)').matches) return false;
-  return (
-    window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(hover: none)').matches
-  );
-}
-
-// The press animation is only worth its delay when the reader can see it.
-function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return false;
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
 
 export default function Library() {
   // Which shelf this page is showing. Read from disk so the app comes back to
@@ -207,6 +252,21 @@ export default function Library() {
   // header icons, and per-book actions live in a bottom sheet opened by a
   // long-press on the cover.
   const [searchOpen, setSearchOpen] = useState(false);
+  // The phone's search field, so that opening it hands the caret over in the
+  // same breath. One tap is the whole point of this door: a box that appears
+  // without the keyboard is a box the reader has to aim at again.
+  //
+  // One frame later, because the input is `display:none` until `.search-open`
+  // lands (the phone media query), and focus() on a hidden element does nothing
+  // at all — silently. Same rule as the password field below, and as the
+  // reader's note preview: a frame is what the browser needs to make a box
+  // focusable, and no more than that.
+  const searchRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!searchOpen) return;
+    const id = requestAnimationFrame(() => searchRef.current?.focus());
+    return () => cancelAnimationFrame(id);
+  }, [searchOpen]);
   const [importOpen, setImportOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
   const [menuBook, setMenuBook] = useState<Book | null>(null);
@@ -224,6 +284,12 @@ export default function Library() {
   useBackClose(shelfSheet, () => setShelfSheet(false));
   useBackClose(!!shelfMenu, () => setShelfMenu(null));
   useBackClose(!!shelfDialog, () => closeShelfDialog(shelfDialog));
+  // Selection mode is a screen state, not a sheet, but a back gesture must end
+  // it before it ends the app: the shelf is the root page, so without a layer
+  // of its own the swipe leaves EpubMaker mid-selection with the action bar
+  // full of books the reader was about to move. It sits BELOW the move sheet on
+  // purpose — that sheet belongs to the selection and closes first.
+  useBackClose(!!selection, () => setSelection(null));
   useBackClose(moveOpen, () => setMoveOpen(false));
   useBackClose(!!unlockTarget, () => setUnlockTarget(null));
   // Shelf progress badges (bookId -> 0..1), refreshed with the shelf.
@@ -243,13 +309,20 @@ export default function Library() {
     if (dirOverride === null) localStorage.removeItem(SORT_DIR_KEY);
     else localStorage.setItem(SORT_DIR_KEY, dirOverride);
   }, [dirOverride]);
-  // How many cards are currently rendered (paging, see PAGE_SIZE). Paging is a
+  // How many cards are currently rendered (paging, see pageSize). Paging is a
   // phone affordance only: the desktop always painted the whole shelf, and the
   // desktop regressions (drop / shelf) pin that — import must be visible
   // without a scroll.
   const [touch] = useState(isTouchPrimary);
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [visibleCount, setVisibleCount] = useState(() => pageSize(storedCols()));
   useEffect(() => localStorage.setItem(SORT_KEY, sort), [sort]);
+  // Covers per row. Removed, not stored as "auto", when 自动 is picked: the
+  // absence of the key is what lets a changed default reach everyone.
+  const [cols, setCols] = useState<ShelfCols | null>(storedCols);
+  useEffect(() => {
+    if (cols === null) localStorage.removeItem(COLS_KEY);
+    else localStorage.setItem(COLS_KEY, String(cols));
+  }, [cols]);
 
   // Ordering is a display concern: the backend returns the shelf in its own
   // order (默认), everything else sorts client-side. localeCompare with the
@@ -285,6 +358,17 @@ export default function Library() {
     for (const b of books) for (const t of b.tags ?? []) m.set(t, (m.get(t) ?? 0) + 1);
     return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
   }, [books]);
+  // The counts are built from the loaded books, so a keyword can take the
+  // active tag's books away and its chip with them. The chip has to outlive
+  // that: it is the filter's only visible surface and its only off switch, and
+  // a shelf narrowed by something no pixel admits to reads as books lost.
+  const tags = useMemo<[string, number][]>(
+    () =>
+      activeTag && !tagCounts.some(([t]) => t === activeTag)
+        ? [[activeTag, 0], ...tagCounts]
+        : tagCounts,
+    [activeTag, tagCounts],
+  );
 
   const sortedBooks = useMemo(() => {
     const base = activeTag ? books.filter((b) => (b.tags ?? []).includes(activeTag)) : books;
@@ -303,6 +387,25 @@ export default function Library() {
     return arr;
   }, [books, sort, dir, activeTag]);
   const visibleBooks = touch ? sortedBooks.slice(0, visibleCount) : sortedBooks;
+  // What the list is showing, as opposed to what the shelf holds. The keyword is
+  // applied by the backend and the tag chip here, so both change what counts:
+  // the pill above the grid and the empty state inside it answer the same
+  // question, and a pill left on the shelf's full size over a filtered list
+  // contradicts the cards right below it.
+  const searchTerm = keyword.trim();
+  const filtering = searchTerm !== '' || activeTag !== null;
+  // A locked shelf has no list to count — its books are the thing the password
+  // buys — so it keeps its size while a keyword is being typed.
+  const shownCount =
+    filtering && !shelfLocked ? sortedBooks.length : (currentShelf?.bookCount ?? books.length);
+  // Which hint belongs under an empty, filtered shelf. The keyword only emptied
+  // it when it matched nothing at all: if it matched books and the tag took them
+  // away, telling the reader to type something else is advice that cannot work.
+  const emptyHint = activeTag
+    ? books.length > 0
+      ? '清空标签筛选就能看到它们'
+      : '换个关键词，或清空标签筛选'
+    : '换个关键词试试，书名和作者都能搜';
   const totalRef = useRef(sortedBooks.length);
   totalRef.current = sortedBooks.length;
   // Whether the sentinel is currently mounted (cards remain). The observer
@@ -315,10 +418,85 @@ export default function Library() {
   const hasMore = visibleBooks.length < sortedBooks.length;
 
   // A fresh keyword or order restarts paging — otherwise the reader could be
-  // parked on page 4 of a list that just changed underneath them.
+  // parked on page 4 of a list that just changed underneath them. Density is
+  // the same rule: a narrower screenful means a different count, so the page
+  // starts over at the size that setting asks for instead of carrying the old
+  // one across.
   useEffect(() => {
-    if (touch) setVisibleCount(PAGE_SIZE);
-  }, [keyword, sort, dir, activeTag, touch]);
+    if (touch) setVisibleCount(pageSize(cols));
+  }, [keyword, sort, dir, activeTag, touch, cols]);
+
+  /* ---- coming back from a book ----
+     The shelf is a place you browse: you scroll to #24, open it, decide it is
+     not tonight's book, and close it. Landing at the top means finding #25
+     again by hand, every single time. The offset is remembered while the reader
+     scrolls and restored on the way back in.
+
+     Two steps, because the phone paints the shelf in pages: read the memory
+     once the books are in, then scroll to it — and if the browser clamps (the
+     cards above the target are not painted yet), ask for another page and try
+     again on the next commit. Without that the restore would silently stop at
+     the end of the first page.
+
+     And a third thing, which only the phone showed: landing is not staying.
+     Closing a book re-sorts the shelf — the book you just read moves to its
+     new place — and reordering re-inserts every card. For a frame the scroller
+     holds no cards at all, and the browser clamps its offset to 0 before the
+     cards come back. So the target is held for a moment and re-asserted on any
+     frame where it drifted, until the offset survives on its own. */
+  const scrollElRef = useRef<HTMLDivElement | null>(null);
+  // The search box and the tag filter are part of the list, so they are part of
+  // the key: a position measured in a filtered shelf means nothing unfiltered.
+  const scrollKey = `${shelfScrollKey(shelfId, sort, dir, activeTag)}|${keyword}`;
+  const scrollKeyRef = useRef(scrollKey);
+  scrollKeyRef.current = scrollKey;
+  const restoredKeyRef = useRef<string | null>(null);
+  const scrollTargetRef = useRef<number | null>(null);
+  const scrollHoldRef = useRef(0);
+  useEffect(() => () => window.cancelAnimationFrame(scrollHoldRef.current), []);
+  useEffect(() => {
+    if (loading) return;
+    if (restoredKeyRef.current === scrollKey) return;
+    restoredKeyRef.current = scrollKey;
+    const top = savedShelfScroll(scrollKey);
+    if (top && top > 0) scrollTargetRef.current = top;
+  }, [loading, scrollKey]);
+  useEffect(() => {
+    const el = scrollElRef.current;
+    const target = scrollTargetRef.current;
+    if (!el || target === null) return;
+    el.scrollTop = target;
+    if (el.scrollTop < target - 2) {
+      // Clamped short of the target: the cards above it do not exist yet.
+      if (visibleBooks.length < sortedBooks.length) {
+        setVisibleCount((n) => Math.min(sortedBooks.length, n + pageSize(cols)));
+        return;
+      }
+      scrollTargetRef.current = null;
+      return;
+    }
+    window.cancelAnimationFrame(scrollHoldRef.current);
+    const until = performance.now() + SCROLL_HOLD_MS;
+    const hold = () => {
+      const box = scrollElRef.current;
+      if (!box || scrollTargetRef.current !== target) return;
+      if (Math.abs(box.scrollTop - target) > 2) {
+        box.scrollTop = target;
+        // The clamp has already written its 0 into the memory this restore came
+        // from. Put the real offset back once the cards are there, or the next
+        // visit starts at the top again.
+        if (Math.abs(box.scrollTop - target) <= 2)
+          rememberShelfScroll(scrollKeyRef.current, target);
+      }
+      if (performance.now() < until) scrollHoldRef.current = requestAnimationFrame(hold);
+      else scrollTargetRef.current = null;
+    };
+    scrollHoldRef.current = requestAnimationFrame(hold);
+  }, [visibleBooks.length, sortedBooks.length, cols]);
+  // Anything the reader does to the list ends the restore's claim on it.
+  const releaseScrollRestore = () => {
+    scrollTargetRef.current = null;
+  };
 
   // Load more when the sentinel drifts into view. The scroll container is
   // .lib-scroll (the only scroller on this page), the sentinel renders just
@@ -331,14 +509,14 @@ export default function Library() {
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          setVisibleCount((n) => Math.min(totalRef.current, n + PAGE_SIZE));
+          setVisibleCount((n) => Math.min(totalRef.current, n + pageSize(cols)));
         }
       },
       { root: el.closest('.lib-scroll'), rootMargin: '240px' },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [keyword, sort, dir, activeTag, books, loading, touch, hasMore]);
+  }, [keyword, sort, dir, activeTag, books, loading, touch, hasMore, cols]);
 
   /* ---- long-press: the phone's per-book menu ----
      A 500ms hold anywhere on the card opens the sheet; any movement cancels it
@@ -655,22 +833,10 @@ export default function Library() {
   const isFileDrag = (e: ReactDragEvent) =>
     Array.from(e.dataTransfer?.types ?? []).includes('Files');
 
-  // Desktop: build inline and let the browser download. Phone: there is no
-  // download to trigger, so the built file goes to the system share sheet and
-  // the reader sends it wherever they like.
+  // The host decides where the file goes: the share sheet on the phone, the
+  // native save dialog on the desktop. See exportEpub.ts.
   async function exportBook(book: Book) {
-    try {
-      if (canShareEpubFile()) {
-        toast('正在生成 EPUB…');
-        const { path, filename } = await api.exportBookFile(book.id);
-        shareEpubFile(path, filename);
-        return;
-      }
-      const { filename, dataUrl } = await api.exportBook(book.id);
-      downloadDataUrl(filename, dataUrl);
-    } catch (e) {
-      toastError(e);
-    }
+    await exportBookToHost(book.id);
   }
 
   // Opens the native csv picker and builds the local dictionary. This blocks
@@ -733,7 +899,7 @@ export default function Library() {
     const cached = cachedBooks(id);
     setBooks(cached ?? []);
     setLoading(cached === null);
-    setVisibleCount(PAGE_SIZE);
+    setVisibleCount(pageSize(cols));
     setActiveTag(null);
     setKeyword('');
     setSelection(null);
@@ -1108,7 +1274,7 @@ export default function Library() {
                 />
               </svg>
             )}
-            <span className="shelf-pill-count">{currentShelf?.bookCount ?? books.length} 本</span>
+            <span className="shelf-pill-count">{shownCount} 本</span>
             <svg
               className="shelf-pill-caret"
               width="12"
@@ -1153,7 +1319,15 @@ export default function Library() {
         <button
           className="btn ghost lib-search-toggle"
           aria-label={searchOpen ? '收起搜索' : '搜索'}
-          onClick={() => setSearchOpen((v) => !v)}
+          // Closing takes the keyword with it. The input is the only surface
+          // that ever shows a filter, so a box that closed while keeping one
+          // would leave the shelf short of books with nothing on screen saying
+          // why — the count pill above would contradict the list below.
+          onClick={() => {
+            const next = !searchOpen;
+            setSearchOpen(next);
+            if (!next) setKeyword('');
+          }}
         >
           <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
             <circle cx="8.6" cy="8.6" r="5.9" fill="none" stroke="currentColor" strokeWidth="1.7" />
@@ -1201,6 +1375,7 @@ export default function Library() {
           </button>
         )}
         <input
+          ref={searchRef}
           className="input lib-search-input"
           placeholder="搜索书名或作者…"
           value={keyword}
@@ -1239,7 +1414,7 @@ export default function Library() {
           </button>
         </div>
       ) : (
-        tagCounts.length > 0 && (
+        tags.length > 0 && (
           <div className="lib-tags" role="group" aria-label="按标签筛选">
             <button
               className={`lib-tag-chip${activeTag === null ? ' on' : ''}`}
@@ -1247,7 +1422,7 @@ export default function Library() {
             >
               全部
             </button>
-            {tagCounts.map(([t, n]) => (
+            {tags.map(([t, n]) => (
               <button
                 key={t}
                 className={`lib-tag-chip${activeTag === t ? ' on' : ''}`}
@@ -1261,7 +1436,23 @@ export default function Library() {
         )
       )}
 
-      <div className="lib-scroll">
+      <div
+        className="lib-scroll"
+        ref={scrollElRef}
+        // Only the reader's own scrolling is remembered: the restore below sets
+        // scrollTop on the element, which fires this too, and that write is the
+        // same number. The clamp that can cut in while the list is reordered is
+        // the exception — it writes a 0 — and the hold below puts the truth
+        // back, so nothing here has to guess which write was the browser's.
+        onScroll={(e) => rememberShelfScroll(scrollKey, e.currentTarget.scrollTop)}
+        // A finger or a wheel on the list means the reader is driving now: drop
+        // whatever is left of the restore instead of pulling the offset back
+        // under them. The hold is short, but it is long enough to fight a
+        // desktop wheel, which arrives without a pointerdown.
+        onPointerDown={releaseScrollRestore}
+        onWheel={releaseScrollRestore}
+        onKeyDown={releaseScrollRestore}
+      >
         {desktop && !shelfLocked ? (
           <div className={`dropzone${over ? ' over' : ''}`} onClick={() => void pickAndImport()}>
             {importing ? '正在解析 EPUB…' : '把 .epub 文件拖到这里，或点击选择文件（支持多选）'}
@@ -1306,20 +1497,48 @@ export default function Library() {
           </div>
         ) : loading ? (
           <div className="loading">加载中…</div>
-        ) : books.length === 0 ? (
+        ) : sortedBooks.length === 0 ? (
+          /* No cards to paint. Which sentence that deserves depends on why:
+             an empty shelf is a place to start, a filtered shelf that came back
+             with nothing is a query to change. Printing "这个书架还是空的" over a
+             search miss sends the reader off to import the books they already
+             have. The condition is on sortedBooks, not on the loaded books, so
+             a tag chip that hides every book gets the same treatment instead of
+             an empty grid.
+             No "清空筛选" button: on the phone the keyword lives behind the search
+             icon, and closing it already takes the keyword away; on the desktop
+             the field is on screen. */
           <div className="empty">
-            <p style={{ fontSize: 15, marginBottom: 6 }}>这个书架还是空的</p>
-            <p>
-              {shelves.length > 1
-                ? '导入 EPUB，或把别的书架上的书移动过来'
-                : '导入第一本 EPUB 开始整理吧'}
-            </p>
+            {filtering ? (
+              <>
+                <p style={{ fontSize: 15, marginBottom: 6 }}>
+                  {/* Blame the filter that actually emptied the list: the
+                      keyword only did it when it matched nothing, otherwise the
+                      tag is what has nothing to show — "没有匹配「Author B」的
+                      书" about fourteen books would be a lie. */}
+                  {searchTerm && books.length === 0
+                    ? `没有匹配「${searchTerm}」的书`
+                    : `标签「${activeTag}」下还没有书`}
+                </p>
+                <p>{emptyHint}</p>
+              </>
+            ) : (
+              <>
+                <p style={{ fontSize: 15, marginBottom: 6 }}>这个书架还是空的</p>
+                <p>
+                  {shelves.length > 1
+                    ? '导入 EPUB，或把别的书架上的书移动过来'
+                    : '导入第一本 EPUB 开始整理吧'}
+                </p>
+              </>
+            )}
           </div>
         ) : (
-          <div className="grid">
+          <div className={`grid${cols ? ` cols-${cols}` : ''}`}>
             {visibleBooks.map((b) => {
               const pct = progress[b.id];
               const pctLabel = pct > 0 ? `${Math.min(100, Math.round(pct * 100))}%` : null;
+              const author = authorName(b.author);
               return (
                 <div
                   className={`book-card${pressedBook === b.id ? ' pressing' : ''}${
@@ -1353,19 +1572,24 @@ export default function Library() {
                         decoding="async"
                       />
                     ) : (
-                      <div className="placeholder">{b.title}</div>
+                      // No jacket in the file: draw a cloth binding from the
+                      // title rather than printing the title as the picture.
+                      <BookJacket title={b.title} />
                     )}
                   </div>
                   <div className="book-body">
                     <div className="book-title" title={b.title}>
                       {b.title}
                     </div>
-                    <div className="book-meta book-meta-row">
-                      <span className="book-author">{b.author || '未知作者'}</span>
-                      {/* The badge is fixed-size and sits at the line's end; the
-                          author span shrinks instead of ever covering it. */}
-                      {pctLabel && <span className="book-progress">{pctLabel}</span>}
-                    </div>
+                    {/* A book with no author gets no author line — not a stand-in
+                        like 未知作者 either, which is why the row is conditional
+                        as a whole. The progress badge stays, pinned right. */}
+                    {(author || pctLabel) && (
+                      <div className="book-meta book-meta-row">
+                        {author && <span className="book-author">{author}</span>}
+                        {pctLabel && <span className="book-progress">{pctLabel}</span>}
+                      </div>
+                    )}
                     {(b.tags?.length ?? 0) > 0 && (
                       <div className="book-tags">
                         {/* Two chips fit the card body; the rest collapse into
@@ -1688,13 +1912,15 @@ export default function Library() {
         </div>
       )}
 
-      {/* Shelf ordering. Persisted; the phone reaches it from the header
-          sort icon. Picking a key resets to its natural direction; the
-          方向 row flips 顺序/倒序 and stays open so the ✓ is visible. */}
+      {/* Shelf ordering and density. Persisted; the phone reaches it from the
+          header sort icon. Picking a key resets to its natural direction; the
+          方向 row flips 顺序/倒序 and stays open so the ✓ is visible. Density
+          lives here rather than behind a fourth header icon — the header has
+          no room at 360px, and "how the shelf is laid out" is one question. */}
       {sortOpen && (
         <div className="sheet-mask" onClick={() => setSortOpen(false)}>
           <div className="sheet" role="menu" onClick={(e) => e.stopPropagation()}>
-            <div className="sheet-title">排序方式</div>
+            <div className="sheet-title">排序与视图</div>
             {SORT_OPTIONS.map((o) => (
               <button
                 key={o.id}
@@ -1705,7 +1931,7 @@ export default function Library() {
                   // Reset paging in the same batch: without this the commit
                   // between the pick and the reset effect renders the whole
                   // sorted shelf once — 169 covers decoded for one frame.
-                  setVisibleCount(PAGE_SIZE);
+                  setVisibleCount(pageSize(cols));
                   setSortOpen(false);
                 }}
               >
@@ -1715,7 +1941,7 @@ export default function Library() {
             ))}
             {sort !== 'default' && (
               <>
-                <div className="sheet-dir-label">方向</div>
+                <div className="sheet-label">方向</div>
                 {(
                   [
                     { id: 'asc', label: '顺序' },
@@ -1733,6 +1959,22 @@ export default function Library() {
                 ))}
               </>
             )}
+            {/* Density applies on the tap and the sheet stays open: the grid
+                above the sheet is the preview, so closing it would mean
+                reopening it to compare 3 against 4. */}
+            <div className="sheet-label">每行显示</div>
+            <div className="sheet-cols" role="group" aria-label="每行显示的书本数量">
+              {COLS_OPTIONS.map((o) => (
+                <button
+                  key={o.label}
+                  className={`lib-tag-chip sheet-col-chip${cols === o.id ? ' on' : ''}`}
+                  aria-pressed={cols === o.id}
+                  onClick={() => setCols(o.id)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
             <button className="sheet-item cancel" onClick={() => setSortOpen(false)}>
               取消
             </button>
@@ -1848,7 +2090,7 @@ export default function Library() {
                 {editBook.thumbUrl || editBook.coverUrl ? (
                   <img src={editBook.thumbUrl || editBook.coverUrl!} alt="" />
                 ) : (
-                  <span>{editBook.title.slice(0, 2)}</span>
+                  <BookJacket title={editBook.title} />
                 )}
               </div>
               <button className="btn ghost" disabled={editBusy} onClick={() => void changeCover()}>

@@ -316,3 +316,37 @@ func TestCrossingTheCeilingTrimsAndSaysSo(t *testing.T) {
 		t.Error("the trim note never reached the ring buffer")
 	}
 }
+
+// The reader heartbeat runs every fifteen seconds. In the ring it would be the
+// only thing left after an hour of reading, so it is written to the file and
+// kept out of the list the settings page scrolls — including when that list is
+// rebuilt from the file's tail at startup.
+func TestTraceReachesTheFileAndNotTheRing(t *testing.T) {
+	dir := reset(t)
+	Event(LevelInfo, "ai", "答了", "chars", "12")
+	Trace("reader", "心跳", "detail", `{"page":3}`)
+	Event(LevelWarn, "tts", "错音", "detail", "boom")
+
+	got := Entries(0, "", "")
+	if len(got) != 2 {
+		t.Fatalf("entries = %d, want 2 (the heartbeat must not be one): %+v", len(got), got)
+	}
+	if got[0].Msg != "答了" || got[1].Msg != "错音" {
+		t.Errorf("ring order = %q, %q", got[0].Msg, got[1].Msg)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, logFileName))
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if !strings.Contains(string(raw), `"msg":"心跳"`) || !strings.Contains(string(raw), `"level":"trace"`) {
+		t.Errorf("the heartbeat is not in the file:/n%s", raw)
+	}
+
+	// A restart rebuilds the ring from the tail of that file.
+	SetDir("")
+	SetDir(dir)
+	if again := Entries(0, "", ""); len(again) != 2 {
+		t.Fatalf("after reload entries = %d, want 2: %+v", len(again), again)
+	}
+}

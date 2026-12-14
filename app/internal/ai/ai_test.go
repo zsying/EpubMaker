@@ -139,9 +139,13 @@ func TestChatTimeout(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	old := requestTimeout
+	// httptest serves on 127.0.0.1, which is a LOCAL endpoint and therefore
+	// gets the longer bound. Both vars have to be squeezed or this test would
+	// sit and wait for two minutes.
+	old, oldLocal := requestTimeout, localRequestTimeout
 	requestTimeout = 30 * time.Millisecond
-	t.Cleanup(func() { requestTimeout = old })
+	localRequestTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { requestTimeout, localRequestTimeout = old, oldLocal })
 
 	c := NewClient(Config{BaseURL: srv.URL, APIKey: "sk-test", Model: "gpt-test"})
 	_, err := c.Chat(context.Background(), "sys", "user")
@@ -357,5 +361,24 @@ func TestAskMessagesRejectsEmpty(t *testing.T) {
 	c := NewClient(Config{BaseURL: "http://ai.test/v1", Model: "m"})
 	if _, err := c.AskMessages(context.Background(), nil); err == nil {
 		t.Error("an empty message list must be refused")
+	}
+}
+
+// A profile that says 4096 must not be sent the 4096-token answer cap that
+// was sized for a hosted 128K model: the cap itself would fill the window.
+func TestASmallWindowShrinksTheAnswerCap(t *testing.T) {
+	cap := &capture{}
+	srv := fakeProvider(t, 200, `{"choices":[{"message":{"content":"ok"}}]}`, cap)
+
+	c := NewClient(Config{BaseURL: srv.URL, Model: "m", ContextLength: 4096})
+	if _, err := c.Chat(context.Background(), "s", "u"); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	got, _ := cap.body["max_tokens"].(float64)
+	if int(got) != AnswerTokensFor(4096) {
+		t.Errorf("max_tokens = %v, want %d", cap.body["max_tokens"], AnswerTokensFor(4096))
+	}
+	if int(got) >= DefaultMaxTokens {
+		t.Errorf("max_tokens = %v, a 4K model still got the hosted cap", cap.body["max_tokens"])
 	}
 }

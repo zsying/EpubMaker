@@ -135,7 +135,22 @@ export default function WebDav() {
   // Tapping a file row wraps that name instead of leaving it with an ellipsis.
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
-  const [importResult, setImportResult] = useState<{ ok: number; errors: string[] } | null>(null);
+  const [importResult, setImportResult] = useState<{
+    ok: number;
+    errors: string[];
+    /** The reader stopped the batch; the files after that point were skipped. */
+    stopped?: boolean;
+  } | null>(null);
+  /** The file being fetched right now, out of how many. */
+  const [importProgress, setImportProgress] = useState<{
+    done: number;
+    total: number;
+    name: string;
+  } | null>(null);
+  // A batch is a loop of single-file calls, so stopping is a flag it sees
+  // between files: the one in flight cannot be aborted, only not followed.
+  const stopImportRef = useRef(false);
+  const [stopping, setStopping] = useState(false);
 
   // 恢复上次保存的连接信息（仅填充表单，不自动连接）
   useEffect(() => {
@@ -281,27 +296,64 @@ export default function WebDav() {
 
   const filtering = tokens.length > 0;
 
+  /**
+   * Imports the picked files, one call each, so the bar can name the file it
+   * is on.
+   *
+   * The backend takes a whole list in one call, but then there is nothing to
+   * report between the tap and the last file: thirty books over a slow NAS is
+   * a minute of a spinner with no way to tell working from stuck. One file per
+   * call also isolates the failures — a book that has been moved on the server
+   * stays a line in the report instead of taking the rest of the batch with it.
+   */
   async function importItems(list: WebDavEntry[]) {
-    if (!conn || !list.length) return;
+    if (!conn || !list.length || importing) return;
     const items = list.map((e) => ({ path: e.path, name: e.name }));
+    const shelf = currentShelfId();
+    let ok = 0;
+    const errors: string[] = [];
+    stopImportRef.current = false;
+    setStopping(false);
     setImporting(true);
+    setImportResult(null);
+    setImportProgress({ done: 0, total: items.length, name: items[0].name });
     try {
-      const res = await api.webdavImport(conn, items, currentShelfId());
-      const ok = res.books?.length ?? 0;
-      const errors = res.errors ?? [];
-      setImportResult({ ok, errors });
+      for (let i = 0; i < items.length; i++) {
+        if (stopImportRef.current) break;
+        const it = items[i];
+        setImportProgress({ done: i, total: items.length, name: it.name });
+        try {
+          const res = await api.webdavImport(conn, [it], shelf);
+          ok += res.books?.length ?? 0;
+          if (res.errors) errors.push(...res.errors);
+        } catch (e) {
+          // A one-file call fails with the backend's own "name: reason" line,
+          // so it is already fit to print.
+          errors.push(e instanceof Error ? e.message : String(e));
+        }
+      }
+      setImportResult({ ok, errors, stopped: stopImportRef.current });
       setSelected(new Set());
-      toast(`成功导入 ${ok} 本书籍`, 'success');
+      if (ok) toast(`成功导入 ${ok} 本书籍`, 'success');
       if (errors.length) toast(errors.join('\n'), 'error', 6000);
-    } catch (e) {
-      toastError(e);
     } finally {
       setImporting(false);
+      setImportProgress(null);
+      setStopping(false);
     }
+  }
+
+  /** Ends the batch after the file being fetched, not in the middle of it. */
+  function stopImport() {
+    stopImportRef.current = true;
+    setStopping(true);
   }
 
   const selectedEntries = entries.filter((e) => selected.has(e.path) && isEpub(e.name));
   const crumbs = path.split('/').filter(Boolean);
+  // The bar also stands during a single-row import: it is the only thing that
+  // can say which file is being fetched.
+  const showBulk = importing || selectedEntries.length > 0;
 
   /* ---------- 未连接：连接表单 ---------- */
   if (!connected || !conn) {
@@ -375,7 +427,7 @@ export default function WebDav() {
 
   /* ---------- 已连接：文件浏览器 ---------- */
   return (
-    <div className="page">
+    <div className={`page${showBulk ? ' wd-has-bulk' : ''}`}>
       <SubHeader title="WebDAV" tag={conn.baseUrl}>
         <button className="btn ghost" disabled={loading} onClick={() => void loadList(path)}>
           刷新
@@ -455,20 +507,51 @@ export default function WebDav() {
         </span>
       </div>
 
-      {selectedEntries.length > 0 && (
+      {/* The batch's verbs, pinned to the bottom edge: they act on the list,
+          which is what scrolls — with a directory's worth of files picked, the
+          confirm button used to sit above the fold and had to be scrolled back
+          to. While a batch runs the same strip reports the file in flight. */}
+      {showBulk && (
         <div className="wd-bulk">
-          <span>已选 {selectedEntries.length} 个 EPUB</span>
-          <span style={{ flex: 1 }} />
-          <button className="btn sm" onClick={() => setSelected(new Set())}>
-            取消选择
-          </button>
-          <button
-            className="btn sm primary"
-            disabled={importing}
-            onClick={() => void importItems(selectedEntries)}
-          >
-            {importing ? '导入中…' : `导入选中 (${selectedEntries.length})`}
-          </button>
+          {importing && importProgress ? (
+            <>
+              <div className="wd-progress" role="status" aria-live="polite">
+                <div className="wd-progress-line">
+                  <span className="wd-progress-count">
+                    导入 {Math.min(importProgress.done + 1, importProgress.total)}/
+                    {importProgress.total}
+                  </span>
+                  <span className="wd-progress-name" title={importProgress.name}>
+                    {importProgress.name}
+                  </span>
+                </div>
+                <div className="wd-progress-track">
+                  <div
+                    className="wd-progress-fill"
+                    style={{
+                      width: `${Math.round((importProgress.done / Math.max(1, importProgress.total)) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+              <button className="btn sm" disabled={stopping} onClick={stopImport}>
+                {stopping ? '停止中…' : '停止'}
+              </button>
+            </>
+          ) : (
+            <>
+              <span>
+                已选 <b>{selectedEntries.length}</b> 个 EPUB
+              </span>
+              <span style={{ flex: 1 }} />
+              <button className="btn sm" onClick={() => setSelected(new Set())}>
+                取消选择
+              </button>
+              <button className="btn sm primary" onClick={() => void importItems(selectedEntries)}>
+                导入选中 ({selectedEntries.length})
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -483,6 +566,7 @@ export default function WebDav() {
                 ，<b className="wd-fail-count">{importResult.errors.length}</b> 个失败
               </>
             )}
+            {importResult.stopped && <span className="wd-result-stopped">（已停止）</span>}
           </span>
           <span style={{ flex: 1 }} />
           <button className="btn sm ghost" onClick={() => setImportResult(null)}>
@@ -581,7 +665,7 @@ export default function WebDav() {
                         disabled={importing}
                         onClick={() => void importItems([e])}
                       >
-                        {importing ? '导入中…' : '导入'}
+                        导入
                       </button>
                     </>
                   ) : (

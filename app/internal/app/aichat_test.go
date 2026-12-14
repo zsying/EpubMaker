@@ -605,3 +605,106 @@ func TestAIPromptBackendCRUD(t *testing.T) {
 		t.Error("deleting a system prompt must be refused")
 	}
 }
+
+/* --------------------------- history trimming (P1) -------------------------- */
+
+// Trimming is a wire concern only: the stored transcript is the reader's
+// record and must keep every turn, while the request drops the oldest pairs.
+func TestFitTranscriptKeepsTheSystemAndTheQuestion(t *testing.T) {
+	msgs := []ai.Message{
+		{Role: aichat.RoleSystem, Content: "你是英语阅读助手"},
+		{Role: aichat.RoleUser, Content: strings.Repeat("旧问题", 400)},
+		{Role: aichat.RoleAssistant, Content: strings.Repeat("旧回答", 400)},
+		{Role: aichat.RoleUser, Content: "新一点的问题"},
+		{Role: aichat.RoleAssistant, Content: "新一点的回答"},
+		{Role: aichat.RoleUser, Content: "最后一个问题"},
+	}
+	budget := ai.InputBudgetFor(4096)
+	if ai.TranscriptTokens(msgs) <= budget {
+		t.Fatal("the fixture must actually overflow a 4K window")
+	}
+	kept, dropped := fitTranscript(msgs, budget)
+	if dropped == 0 {
+		t.Error("expected the oldest turns to be dropped")
+	}
+	if kept[0].Role != aichat.RoleSystem || kept[0].Content != "你是英语阅读助手" {
+		t.Errorf("first sent message = %+v, want the pinned system prompt", kept[0])
+	}
+	if kept[len(kept)-1].Content != "最后一个问题" {
+		t.Errorf("last sent message = %+v, want the new question", kept[len(kept)-1])
+	}
+	if got := ai.TranscriptTokens(kept); got > budget {
+		t.Errorf("trimmed transcript is %d tokens, budget is %d", got, budget)
+	}
+	if kept[1].Role != aichat.RoleUser {
+		t.Errorf("first kept turn = %q, want a user turn (pairs, not halves)", kept[1].Role)
+	}
+	// A short transcript is left completely alone.
+	short := msgs[3:]
+	keptShort, droppedShort := fitTranscript(short, budget)
+	if droppedShort != 0 || len(keptShort) != len(short) {
+		t.Errorf("a short transcript was trimmed: dropped %d", droppedShort)
+	}
+}
+
+func TestAIChatSendTrimsOldTurnsOnASmallWindow(t *testing.T) {
+	resetAI(t)
+	saveAIConfig(t, ai.Config{BaseURL: "http://ai.test/v1", APIKey: "sk-test", Model: "m", ContextLength: 4096})
+	stubAI(t, func(system, user string) (string, error) {
+		return `{"meaning":"翻动书页","translation":"她翻过书页。"}`, nil
+	})
+	b := &Backend{}
+	out := explainOnce(t, b, "turn", "She turned the page and smiled.")
+
+	for i := 0; i < 3; i++ {
+		stubAIChat(t, func(msgs []ai.Message) (string, error) {
+			return strings.Repeat("答", 600), nil
+		})
+		if _, err := b.AIChatSend(out.ConversationId, strings.Repeat("问", 600), ""); err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+	}
+	rec := stubAIChat(t, func(msgs []ai.Message) (string, error) { return "最后回答", nil })
+	if _, err := b.AIChatSend(out.ConversationId, "最后一个问题", ""); err != nil {
+		t.Fatalf("AIChatSend: %v", err)
+	}
+	msgs := rec.transcripts[0]
+	if len(msgs) >= 10 {
+		t.Errorf("sent %d messages, expected the old turns to have been dropped", len(msgs))
+	}
+	if msgs[0].Role != aichat.RoleSystem {
+		t.Errorf("first sent message = %+v, want the system prompt", msgs[0])
+	}
+	if msgs[len(msgs)-1].Content != "最后一个问题" {
+		t.Errorf("last sent message = %+v, want the new question", msgs[len(msgs)-1])
+	}
+	if got := ai.TranscriptTokens(msgs); got > ai.InputBudgetFor(4096) {
+		t.Errorf("wire transcript is %d tokens, over a 4K input budget", got)
+	}
+	detail, _ := b.AIConversation(out.ConversationId)
+	if len(detail.Messages) != 11 {
+		t.Errorf("stored messages = %d, want all 11: trimming must not edit the record",
+			len(detail.Messages))
+	}
+}
+
+// A question that cannot fit even on its own gets an error naming the number
+// to change, before anything is stored or sent.
+func TestAIChatSendRefusesAQuestionThatCannotFit(t *testing.T) {
+	resetAI(t)
+	saveAIConfig(t, ai.Config{BaseURL: "http://ai.test/v1", APIKey: "sk-test", Model: "m", ContextLength: ai.MinContextLength})
+	rec := stubAIChat(t, func(msgs []ai.Message) (string, error) {
+		return "should not be called", nil
+	})
+	b := &Backend{}
+	_, err := b.AIChatSend("", strings.Repeat("长", 3000), "")
+	if err == nil || !strings.Contains(err.Error(), "上下文长度") {
+		t.Fatalf("error = %v, want one naming the configured window", err)
+	}
+	if rec.calls != 0 {
+		t.Error("a request was sent that cannot possibly fit")
+	}
+	if convs := listConvs(t, b); len(convs) != 0 {
+		t.Errorf("a failed question left %d empty conversations behind", len(convs))
+	}
+}

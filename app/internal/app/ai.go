@@ -38,34 +38,70 @@ import (
 
 /* ------------------------------ configuration ------------------------------ */
 
-// GetAIConfig returns the AI settings for the settings page, with the key
-// masked: the frontend never receives it, so it can only show whether one is
-// stored, never leak it into a screenshot or a bug report.
+// GetAIConfig returns the AI settings for the settings page, with every key
+// masked: the frontend never receives one, so it can only show whether a key
+// is stored, never leak it into a screenshot or a bug report.
 func (b *Backend) GetAIConfig() (*aiconfig.View, error) {
-	cfg, err := aiconfig.Load()
+	s, err := aiconfig.LoadStore()
 	if err != nil {
 		return nil, err
 	}
-	v := aiconfig.NewView(cfg)
+	v := aiconfig.NewView(s)
 	return &v, nil
 }
 
-// SaveAIConfig stores the settings. A blank key keeps the stored one — the
-// settings page never receives the key, so a model-only change sends a blank
-// one back. chatSystem is the standing prompt for hand-made conversations; a
-// blank one restores the built-in default (ChatSystemFor resolves it).
-func (b *Backend) SaveAIConfig(baseURL, apiKey, model, chatSystem string) error {
-	err := aiconfig.Save(ai.Config{
-		BaseURL:    baseURL,
-		APIKey:     apiKey,
-		Model:      model,
-		ChatSystem: chatSystem,
+// AISaveProfile creates (blank id) or updates one provider configuration and
+// returns the stored row. Profiles are what make switching cheap: a reader who
+// keeps a local model for the commute and a hosted one at home edits neither
+// when he moves from the train to the desk.
+//
+// A blank key keeps the stored one — the page never receives it — and a blank
+// name resolves to the provider's name, so adding a second OpenAI key does not
+// become a naming exercise.
+func (b *Backend) AISaveProfile(id, name, baseURL, apiKey, model string, contextLength int) (*aiconfig.ProfileView, error) {
+	p, err := aiconfig.SaveProfile(aiconfig.Profile{
+		ID: id, Name: name, BaseURL: baseURL, APIKey: apiKey, Model: model,
+		ContextLength: contextLength,
 	})
 	if err != nil {
-		logx.Event(logx.LevelWarn, "ai", "设置保存失败", "error", err.Error())
+		logx.Event(logx.LevelWarn, "ai", "接口配置保存失败", "error", err.Error())
+		return nil, err
+	}
+	logx.Event(logx.LevelInfo, "ai", "接口配置已保存",
+		"id", p.ID, "name", p.Name, "baseUrl", p.BaseURL, "model", p.Model,
+		"contextLength", itoa(p.ContextLength), "key", keyNote(apiKey))
+	row := aiconfig.ProfileViewOf(p)
+	return &row, nil
+}
+
+// keyNote says what happened to the key without ever logging it.
+func keyNote(apiKey string) string {
+	if strings.TrimSpace(apiKey) == "" {
+		return "kept"
+	}
+	return "set"
+}
+
+// AIDeleteProfile removes one configuration; the active role moves to whatever
+// is left.
+func (b *Backend) AIDeleteProfile(id string) error {
+	if err := aiconfig.DeleteProfile(id); err != nil {
+		logx.Event(logx.LevelWarn, "ai", "删除接口配置失败", "id", id, "error", err.Error())
 		return err
 	}
-	logx.Event(logx.LevelInfo, "ai", "设置已保存", "baseUrl", baseURL, "model", model)
+	logx.Event(logx.LevelInfo, "ai", "接口配置已删除", "id", id)
+	return nil
+}
+
+// AIActivateProfile switches which configuration the app calls, now and for
+// every later request. The switch is the feature, so it is one call of its own
+// rather than a flag on a save.
+func (b *Backend) AIActivateProfile(id string) error {
+	if err := aiconfig.Activate(id); err != nil {
+		logx.Event(logx.LevelWarn, "ai", "切换接口配置失败", "id", id, "error", err.Error())
+		return err
+	}
+	logx.Event(logx.LevelInfo, "ai", "已切换接口配置", "id", id)
 	return nil
 }
 
@@ -87,28 +123,43 @@ func (b *Backend) AISaveChatSystem(chatSystem string) error {
 	return nil
 }
 
-// AITestConnection makes one tiny real call against the stored settings, so
-// the settings page can show whether they work before the reader relies on
-// them. It is the only AI call the app makes without the reader asking for
-// content — and it is still an explicit button press.
-func (b *Backend) AITestConnection() (map[string]any, error) {
-	cfg, err := aiconfig.Load()
-	if err != nil {
-		return nil, err
+// AITestProfile makes one tiny real call against the values in the form, so a
+// key can be tested before it is saved. It is the only AI call the app makes
+// without the reader asking for content — and it is still an explicit button
+// press.
+//
+// A blank key with an id falls back to that profile's stored key: the page
+// never receives the key, so "test what I typed" would otherwise fail for
+// every configuration that already has one.
+func (b *Backend) AITestProfile(id, baseURL, apiKey, model string, contextLength int) (map[string]any, error) {
+	cfg := ai.Config{
+		BaseURL:       strings.TrimSpace(baseURL),
+		APIKey:        strings.TrimSpace(apiKey),
+		Model:         strings.TrimSpace(model),
+		ContextLength: contextLength,
 	}
-	if !cfg.Configured() {
-		logx.Event(logx.LevelWarn, "ai", "测试连接：未配置", "file", aiconfig.Path())
-		return map[string]any{"ok": false, "error": errAINotConfigured.Error()}, nil
+	if cfg.APIKey == "" && id != "" {
+		if s, err := aiconfig.LoadStore(); err == nil {
+			if p := s.Profile(id); p != nil {
+				cfg.APIKey = p.APIKey
+			}
+		}
+	}
+	if err := aiconfig.Validate(cfg); err != nil {
+		logx.Event(logx.LevelWarn, "ai", "测试连接：表单不完整", "error", err.Error())
+		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	reply, err := aiAsk(context.Background(), cfg,
 		"你是一个连接测试服务，只用于验证接口可用。",
 		"请回复：连接正常")
 	if err != nil {
-		logx.Event(logx.LevelWarn, "ai", "测试连接失败", "error", err.Error())
-		return map[string]any{"ok": false, "error": "AI 请求失败：" + err.Error()}, nil
+		logx.Event(logx.LevelWarn, "ai", "测试连接失败",
+			"baseUrl", cfg.BaseURL, "model", cfg.Model, "error", err.Error())
+		return map[string]any{"ok": false, "error": aiRequestError(err).Error()}, nil
 	}
 	if strings.TrimSpace(reply.Content) == "" {
 		logx.Event(logx.LevelWarn, "ai", "测试连接：空回答",
+			"model", cfg.Model,
 			"finish", reply.Finish,
 			"reasoningChars", itoa(len([]rune(reply.Reasoning))))
 		return map[string]any{"ok": false, "error": "接口返回了空内容，请检查模型名称"}, nil
@@ -143,7 +194,35 @@ var (
 	errAIBadReply      = errors.New("AI 返回内容无法解析，请重试")
 	errAITruncated     = errors.New("AI 的回答被截断了（输出达到长度上限），请重试或换一个模型")
 	errAIReasoningOnly = errors.New("AI 只输出了思考过程，没有给出回答（多为输出上限不足或该模型不支持此接口），请重试或换一个模型")
+	// The two transport failures a reader can actually do something about.
+	// "context deadline exceeded" is Go's request deadline, NOT a model
+	// context window — leaving it on screen had a reader chasing num_ctx for
+	// a request that was simply too slow.
+	errAIRequestTimeout  = errors.New("AI 请求超时：模型在限定时间内没有返回。本地模型首次加载较慢，可先在电脑上预热（ollama run <模型>），或换用更小的模型")
+	errAIContextOverflow = errors.New("服务端提示上下文超限：请求内容超过该模型服务端的窗口。请把接口设置里的「上下文长度」调成服务端的实际值；Ollama 需在服务端设置 OLLAMA_CONTEXT_LENGTH 或 Modelfile 的 num_ctx 后重启")
 )
+
+// contextOverflowRe recognises the several wordings providers use for a 400
+// caused by too many input tokens. It is only used to pick a better message;
+// the original StatusError is still what the log keeps.
+var contextOverflowRe = regexp.MustCompile(`(?i)context[_ ]?(length|window)|maximum context|too many tokens|prompt is too long|exceeds .{0,20}token|num_ctx`)
+
+// aiRequestError turns a transport error into something a reader can act on.
+// Everything else keeps the original text: "provider responded 401" already
+// says what to fix.
+func aiRequestError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "context deadline exceeded") {
+		return errAIRequestTimeout
+	}
+	var se *ai.StatusError
+	if errors.As(err, &se) && se.Status == 400 && contextOverflowRe.MatchString(se.Body) {
+		return errAIContextOverflow
+	}
+	return fmt.Errorf("AI 请求失败：%w", err)
+}
 
 // aiAnswer is one completed (or cached) exchange: the text plus the facts that
 // explain an empty or broken one.
@@ -180,15 +259,31 @@ func badReplyError(a aiAnswer) error {
 	return errAIBadReply
 }
 
+// cacheKey composes the ai_cache key for one ask: capability, model, prompt.
+//
+// Every reader and writer of the cache goes through here. Three call sites
+// building the string by hand is how the word card's cached read fell out of
+// step with what the ask wrote the moment the key grew a model field, and the
+// symptom (a card that never shows a stored explanation) points at the cache
+// rather than at the key format.
+func cacheKey(kind, system, user string) string {
+	model := ""
+	if cfg, err := aiconfig.Load(); err == nil {
+		model = cfg.Model
+	}
+	return aicache.Key(kind, model+"\n"+system+"\n"+user)
+}
+
 // askCached answers from ai_cache when possible and otherwise calls the
 // provider, storing the answer. Only non-empty answers are stored: an empty
 // reply is a soft failure the reader can retry, and a network or HTTP error is
 // not an answer at all. Caching either would make the retry button a lie.
 func askCached(ctx context.Context, kind, system, user string) (aiAnswer, error) {
-	// The key covers the exact prompt: an improved prompt invalidates the
-	// cache by itself, which is what should happen when the questions get
-	// better.
-	key := aicache.Key(kind, system+"\n"+user)
+	// The key covers the exact prompt AND the model (cacheKey): an improved
+	// prompt invalidates the cache by itself, and switching to a stronger model
+	// because an answer was bad must not hand that same bad answer back — with
+	// switching one tap away, a shared cache would make it look broken.
+	key := cacheKey(kind, system, user)
 	if e, err := aicache.Get(key); err == nil && e != nil && e.Response != "" {
 		logx.Event(logx.LevelDebug, "ai", "命中缓存",
 			"kind", kind, "chars", itoa(len([]rune(e.Response))))
@@ -226,7 +321,7 @@ func askCached(ctx context.Context, kind, system, user string) (aiAnswer, error)
 	if err != nil {
 		logx.Event(logx.LevelWarn, "ai", "请求失败",
 			"kind", kind, "ms", itoa64(ms), "error", err.Error())
-		return aiAnswer{}, fmt.Errorf("AI 请求失败：%w", err)
+		return aiAnswer{}, aiRequestError(err)
 	}
 	logx.Event(logx.LevelInfo, "ai", "回答",
 		"kind", kind,
@@ -470,10 +565,38 @@ type SummaryResult struct {
 	ConversationId string `json:"conversationId,omitempty"`
 }
 
-// summarizeBudget caps the chapter text sent to the provider. A chapter is
-// 2k–20k characters; the guide only needs the shape of it, and the budget is
-// what keeps one tap from costing a novel.
-const summarizeBudget = 6000
+// maxSummarizeChars is the COST ceiling from ADR-10: a chapter is 2k-20k
+// characters, and one tap must never put a novel on the wire. It does not
+// depend on the model: a 128K window is a reason not to cut, not a reason to
+// send more text and pay for it.
+const maxSummarizeChars = 6000
+
+// summarizeTextBudget is the WINDOW bound, in tokens, on that same text. The
+// system prompt and the user framing are charged against the input budget
+// too, because they are part of what the provider has to hold in its window.
+func summarizeTextBudget(window int, system, title string) int {
+	n := ai.InputBudgetFor(window)
+	n -= ai.EstimateTokens(system) + 2*ai.MessageOverhead
+	// The title is part of the user message too. Forgetting it is only a few
+	// tokens, but a window that is three tokens over is still a rejected
+	// request — this is the kind of off-by-a-title a fixed 6000 never showed.
+	n -= ai.EstimateTokens("章节标题：" + title + "\n正文：\n")
+	if n < 256 {
+		n = 256
+	}
+	return n
+}
+
+// contextWindowOf reads the active profile's window. A read failure is not
+// fatal here: the request path reports it with the file path, and the default
+// window is a safe budget in the meantime.
+func contextWindowOf() int {
+	cfg, err := aiconfig.Load()
+	if err != nil {
+		return ai.DefaultContextLength
+	}
+	return cfg.ContextWindow()
+}
 
 // SummarizeChapter writes a short guide for one chapter from its own text.
 // This is the one capability that sends a whole chapter's content to the
@@ -487,7 +610,11 @@ func (b *Backend) SummarizeChapter(bookID, chapterID string) (*SummaryResult, er
 	if src == nil {
 		return nil, errors.New("章节不存在")
 	}
-	text, truncated := chapterText(src.HTML, summarizeBudget)
+	// The system prompt is read once: its own cost is charged against the
+	// window before the chapter text is cut, so the two must see one text.
+	system := aiprompt.ContentFor(aiprompt.SysGuide)
+	text, truncated := chapterText(src.HTML, maxSummarizeChars,
+		summarizeTextBudget(contextWindowOf(), system, src.Title))
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("章节正文为空，无法生成导读")
 	}
@@ -495,7 +622,7 @@ func (b *Backend) SummarizeChapter(bookID, chapterID string) (*SummaryResult, er
 	aiMu.Lock()
 	defer aiMu.Unlock()
 
-	system, user := summarizePrompt(src.Title, text)
+	user := summarizeUser(src.Title, text)
 	ans, err := askCached(context.Background(), "summarize", system, user)
 	if err != nil {
 		return nil, err
@@ -514,10 +641,11 @@ func (b *Backend) SummarizeChapter(bookID, chapterID string) (*SummaryResult, er
 	return out, nil
 }
 
-func summarizePrompt(title, text string) (string, string) {
-	// The 导读 prompt lives in the library (sys-guide), reader-tunable there.
-	system := aiprompt.ContentFor(aiprompt.SysGuide)
-	return system, "章节标题：" + title + "\n正文：\n" + text
+// summarizeUser builds the grounded half of the guide prompt. The system
+// half lives in the library (sys-guide, reader-tunable) and is read by
+// SummarizeChapter, which needs it for the budget as well as the request.
+func summarizeUser(title, text string) string {
+	return "章节标题：" + title + "\n正文：\n" + text
 }
 
 func decodeSummarize(a aiAnswer) (*SummaryResult, error) {
@@ -551,8 +679,9 @@ var blockCloseRe = regexp.MustCompile(`(?i)</(p|div|section|h[1-6]|li|blockquote
 
 // chapterText flattens chapter HTML into plain text for the prompt. Paragraph
 // breaks are kept — a wall of text summarises worse than paragraphs — and the
-// result is cut to maxChars runes, with truncated reporting the cut.
-func chapterText(rawHTML string, maxChars int) (string, bool) {
+// result is cut twice: to maxTokens (what the model's window can hold) and to
+// maxChars (what one tap is allowed to cost). truncated reports either cut.
+func chapterText(rawHTML string, maxChars, maxTokens int) (string, bool) {
 	withBreaks := blockCloseRe.ReplaceAllString(rawHTML, "\n")
 	lines := strings.Split(withBreaks, "\n")
 	kept := make([]string, 0, len(lines))
@@ -561,12 +690,14 @@ func chapterText(rawHTML string, maxChars int) (string, bool) {
 			kept = append(kept, t)
 		}
 	}
-	text := strings.Join(kept, "\n")
-	runes := []rune(text)
-	if maxChars > 0 && len(runes) > maxChars {
-		return string(runes[:maxChars]), true
+	text, truncated := ai.TruncateToTokens(strings.Join(kept, "\n"), maxTokens)
+	if maxChars > 0 {
+		runes := []rune(text)
+		if len(runes) > maxChars {
+			text, truncated = string(runes[:maxChars]), true
+		}
 	}
-	return text, false
+	return text, truncated
 }
 
 // jsonObject pulls the first {...} span out of a model reply. Providers wrap

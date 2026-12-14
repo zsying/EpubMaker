@@ -4,6 +4,9 @@ import (
 	"archive/zip"
 	"compress/flate"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -29,10 +32,15 @@ type BuildChapter struct {
 
 // BuildAsset is a non-document resource (image, css, font, …). Content is
 // streamed so large files never have to be buffered fully in memory.
+// BuildAsset is one file that travels with the book.
 type BuildAsset struct {
 	Href      string
 	MediaType string
-	Content   io.Reader
+	// Open is called once, when the asset is written, and the reader is closed
+	// immediately after. Lazy on purpose: opening every asset up front meant a
+	// book with 900 images held 900 file handles while it was being built.
+	// Callers pass a closure over the path, not an open file.
+	Open func() (io.ReadCloser, error)
 }
 
 // BuildInput describes the EPUB to produce.
@@ -48,20 +56,40 @@ type BuildInput struct {
 	Assets      []BuildAsset
 }
 
+// maxXMLIDRunes caps a generated id. An href can be a paragraph long, and the
+// id is repeated in every document that points at it.
+const maxXMLIDRunes = 60
+
 // makeIds assigns unique, safe XML ids to each href.
+//
+// The cap is applied to the *prefix*, not the tail: an id must be an NCName,
+// and cutting to the last 60 characters dropped the `id_` prefix entirely — an
+// href ending in `2_split_001.xhtml` produced an id starting with a digit, and
+// two hrefs that share a suffix (`text/part1/ch1.xhtml` and
+// `text/part2/ch1.xhtml`) got the same id, after which every anchor in the
+// second chapter pointed into the first. The tail is replaced by a hash of the
+// whole href instead, which keeps long siblings apart.
 func makeIds(hrefs []string) map[string]string {
 	out := map[string]string{}
 	used := map[string]bool{}
 	for _, href := range hrefs {
 		base := "id_" + strings.NewReplacer("/", "_", ".", "_", ":", "_", "-", "_").Replace(href)
 		base = strings.Trim(base, "_")
-		if len(base) > 60 {
-			base = base[len(base)-60:]
+		if r := []rune(base); len(r) > maxXMLIDRunes {
+			sum := sha256.Sum256([]byte(href))
+			base = string(r[:maxXMLIDRunes-9]) + "_" + hex.EncodeToString(sum[:4])
 		}
 		id := base
 		n := 1
 		for used[id] {
-			id = fmt.Sprintf("%s_%d", base, n)
+			// Two different hrefs can still normalise to the same base; the
+			// suffix makes them distinct without pushing past the cap.
+			suffix := fmt.Sprintf("_%d", n)
+			r := []rune(base)
+			if len(r)+len(suffix) > maxXMLIDRunes {
+				r = r[:maxXMLIDRunes-len(suffix)]
+			}
+			id = string(r) + suffix
 			n++
 		}
 		used[id] = true
@@ -207,9 +235,20 @@ func ternary(cond bool, a, b string) string {
 // uncompressed (red line), then the container, document chapters, assets, and
 // the regenerated nav/ncx/opf. Assets are streamed from their readers so large
 // images are not held in memory.
-func BuildEpub(in BuildInput, w io.Writer) error {
+func BuildEpub(in BuildInput, w io.Writer) (err error) {
 	zw := zip.NewWriter(w)
-	defer zw.Close()
+	// Close writes the archive's central directory. Dropping its error, as a
+	// bare `defer zw.Close()` did, turned a full disk into an export that was
+	// reported as successful while the file was truncated — the reader then
+	// showed a book missing chapters.
+	defer func() {
+		if cerr := zw.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	// Assets are opened by writeAsset and closed before the next one starts, so
+	// there is no set of open handles to unwind here.
 	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
 		return flate.NewWriter(out, 6)
 	})
@@ -263,17 +302,17 @@ func BuildEpub(in BuildInput, w io.Writer) error {
 		}
 	}
 
-	// 4. assets (streamed)
+	// 4. assets (opened one at a time)
 	for _, a := range in.Assets {
-		fw, e := zw.Create(a.Href)
-		if e != nil {
-			return e
-		}
-		if _, e := io.Copy(fw, a.Content); e != nil {
-			return e
-		}
-		if rc, ok := a.Content.(io.Closer); ok {
-			_ = rc.Close()
+		if err := writeAsset(zw, a); err != nil {
+			if errors.Is(err, errAssetUnreadable) {
+				// One image that cannot be read is not worth the whole book:
+				// skip it the way the reader falls back to the original cover.
+				// Nothing was written for it (the open happens first), so the
+				// archive stays well-formed.
+				continue
+			}
+			return err
 		}
 	}
 
@@ -296,6 +335,35 @@ func writeStr(zw *zip.Writer, name, content string) (int, error) {
 		return 0, err
 	}
 	return fw.Write([]byte(content))
+}
+
+// errAssetUnreadable marks "this file could not be opened", as opposed to "the
+// bytes went wrong halfway". The first is worth skipping, the second is not:
+// a half-written entry inside the archive is a corrupt book.
+var errAssetUnreadable = errors.New("epub: asset cannot be opened")
+
+// writeAsset opens one asset, copies it into the archive and closes it again.
+//
+// Opening happens here rather than in the caller because the caller used to open
+// every asset up front: exporting a book with 900 images meant 900 open file
+// handles at once, which on Android (a ~1024 fd soft limit per process) is an
+// EMFILE waiting for the first large illustrated book.
+func writeAsset(zw *zip.Writer, a BuildAsset) (err error) {
+	rc, err := a.Open()
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", errAssetUnreadable, a.Href, err)
+	}
+	defer func() {
+		if cerr := rc.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	fw, err := zw.Create(a.Href)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(fw, rc)
+	return err
 }
 
 func newUUID() string {

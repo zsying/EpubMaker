@@ -130,7 +130,7 @@ export default function LookupHistory() {
       {/* The number is the whole history, not the part on screen: the page is
           read a screenful at a time, and '40 词' that keeps growing as you
           scroll would be a lie about how much is there. */}
-      <SubHeader title="查词历史" tag={total > 0 ? `共 ${total} 词` : undefined} />
+      <SubHeader title="查词历史" tag={total > 0 ? `共 ${total} 词` : undefined} backTo="/vocab" />
 
       <div className="hist-toolbar">
         <input

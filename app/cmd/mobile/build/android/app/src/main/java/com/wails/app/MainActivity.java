@@ -726,6 +726,22 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
+     * Holds the screen on (听书) or lets it sleep again. Main thread only.
+     *
+     * The flag is the one thing that keeps the reading page in the foreground:
+     * the foreground service and the wake lock keep the *process* alive, but a
+     * WebView with the screen off is a frozen WebView, and a frozen page cannot
+     * ask for the next sentence no matter how healthy the process is.
+     */
+    public void setKeepAwake(boolean on) {
+        if (on) {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
+    /**
      * Launch the system document picker. Results are copied into the app's
      * cache directory so Go receives real filesystem paths. Called by
      * WailsBridge on the main thread.

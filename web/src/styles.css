@@ -601,6 +601,15 @@ a {
   min-height: 0;
   overflow-y: auto;
   padding-bottom: 40px;
+  /* Coming back from a book, the shelf re-sorts — the book just read moves to
+     its new place — and every card is re-inserted. Android WebView then drops
+     the scroll offset to 0, about 150ms after the restore has correctly set it.
+     Measured on the phone: 1966 -> 0 -> hold puts it back. Turning scroll
+     anchoring off keeps the numeric offset through the reorder, and the restore
+     no longer needs defending. Desktop chromium never showed the reset, so this
+     line has no gate that fails without it — `shelf-scroll.cjs` only asserts
+     the property is still here. */
+  overflow-anchor: none;
 }
 
 .lib-head h1 {
@@ -689,6 +698,9 @@ a {
   place-items: center;
   overflow: hidden;
   position: relative;
+  /* The jacket's type is sized in cqw, i.e. against this box: the card is 170px
+     wide at two per row and 76px at four, and one font size cannot serve both. */
+  container-type: inline-size;
 }
 
 .cover img {
@@ -698,17 +710,122 @@ a {
   display: block;
 }
 
-.cover .placeholder {
-  font-family: var(--font-serif);
-  font-size: 15px;
-  color: #7c869a;
-  padding: 14px;
-  text-align: center;
-  line-height: 1.5;
+/* A book the shelf has no cover for still gets one: a printed jacket — a flat
+   colour, one large form, the title set into a corner (BookJacket.tsx). Drawn
+   here rather than shipped as an image so it costs no bytes, no decode and no
+   cache entry. */
+.jacket {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  /* Default placement: bottom-left. Each form below moves the type to whichever
+     part of the cover it leaves empty. */
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 10% 11%;
   overflow: hidden;
+  color: var(--jc-ink);
+  background: linear-gradient(162deg, var(--jc-bg1), var(--jc-bg2));
+}
+
+/* The form, on its own layer: the type has to land on flat colour, never on top
+   of the accent — at 74px wide there is no reading yellow on orange. */
+.jacket::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+/* A rule in the accent colour above the title. It ties the type to the form,
+   and keeps a two-word title from looking dropped rather than placed. */
+.jacket-mark {
+  display: block;
+  width: 17cqw;
+  height: max(1.5px, 1.2cqw);
+  background: var(--jc-a);
+  margin-bottom: 9cqw;
+}
+
+/* 1. A disc bleeding off the top-right corner; type in the bottom-left. */
+.jk-p0::before {
+  background: radial-gradient(circle at 86% 14%, var(--jc-a) 0 31cqw, transparent 31cqw);
+}
+
+/* 2. A diagonal split: the lower-right is the accent, the type sits above it.
+   The stop is at 62%, not halfway: the type may run to the last line and the
+   accent must not cut across the end of it. */
+.jk-p1 {
+  justify-content: flex-start;
+}
+
+.jk-p1::before {
+  background: linear-gradient(118deg, transparent 0 62%, var(--jc-a) 62%);
+}
+
+/* 3. An arc rising from the bottom edge; type along the top. */
+.jk-p2 {
+  justify-content: flex-start;
+}
+
+.jk-p2::before {
+  background: radial-gradient(circle at 50% 118%, var(--jc-a) 0 60cqw, transparent 60cqw);
+}
+
+/* 4. A bar down the left edge. The type starts where the bar ends — it is inset
+   rather than right-aligned, because a title long enough to fill the width
+   would otherwise run underneath the bar and lose its first word. */
+.jk-p3 {
+  padding-left: 31%;
+}
+
+.jk-p3::before {
+  background: linear-gradient(90deg, var(--jc-a) 0 20%, transparent 20%);
+}
+
+/* 5. A field of dots — the quietest form, and the only one with the type in the
+   middle: a shelf needs a few covers that say nothing loudly. */
+.jk-p4 {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.jk-p4 .jacket-mark {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.jk-p4::before {
+  background-image: radial-gradient(var(--jc-a-soft) 0 1.1cqw, transparent 1.4cqw);
+  background-size: 13cqw 13cqw;
+}
+
+.jacket-title {
+  font-family: var(--font);
+  font-weight: 700;
+  /* 10.5cqw is 16px on a two-column card and 7.8px at four, where the whole
+     cover is 74px wide; the floor keeps it readable there. */
+  font-size: clamp(9px, 10.5cqw, 17px);
+  line-height: 1.26;
+  letter-spacing: 0.01em;
+  text-wrap: pretty;
+  /* Three lines, not four: the type is anchored in one band of the cover and
+     the form lives in the other. A fourth line would reach into it — the card
+     body spells the whole title out anyway.
+     Longer titles end in an ellipsis rather than shrinking to nothing. */
   display: -webkit-box;
-  -webkit-line-clamp: 5;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* A two-word title is the whole poster: set small in the corner of a 153px
+   cover it reads as dropped rather than placed. */
+.jacket-title.short {
+  font-size: clamp(11px, 16cqw, 28px);
+  line-height: 1.16;
+  letter-spacing: -0.005em;
 }
 
 .book-body {
@@ -757,6 +874,9 @@ a {
 }
 
 .book-progress {
+  /* `margin-left: auto` rather than relying on the author span to push it: a
+     book with no author line still shows its badge at the row's end. */
+  margin-left: auto;
   flex: 0 0 auto;
   font-size: 11px;
   font-weight: 600;
@@ -1004,8 +1124,13 @@ a {
   min-width: 0;
 }
 
+/* The fold control is aimed at, not read: 22px is the width of the chevron, not
+   of a thumb, and a near miss on it opens a chapter instead of folding a group.
+   The column is padding around the glyph, so widening it costs the label 8px of
+   text and buys a target that can be hit without looking. It spans the row
+   height on its own (the row is a flex box with align-items: stretch). */
 .toc-caret {
-  flex: 0 0 22px;
+  flex: 0 0 30px;
   align-self: stretch;
   display: flex;
   align-items: center;
@@ -1016,6 +1141,12 @@ a {
   color: var(--text-3);
   padding: 0;
   border-radius: 6px;
+}
+
+/* A finger needs more than a mouse: 40px is the widest the column can get
+   before the labels in a 300px drawer start wrapping for it. */
+.touch-primary .toc-caret {
+  flex-basis: 40px;
 }
 
 .toc-caret:hover {
@@ -1156,6 +1287,18 @@ a {
   border: 0;
   border-top: 1px solid var(--border);
   margin: 2em 0;
+}
+
+/* Links carry data-doc-href instead of href (the backend rewrites them, see
+   followDocLink): without an href the browser gives <a> neither link colour nor
+   a pointer cursor, so a footnote looks exactly like the text around it. The
+   colour has to come from the theme — the reader ships a sepia and a dark one,
+   and a hard-coded blue is unreadable on both. */
+.reader-content a[data-doc-href] {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 
 .reader-nav {
@@ -1990,6 +2133,38 @@ html[data-app-theme='midnight'] .turn-veil-band {
   min-height: 0;
   overflow-y: auto;
   padding: 8px 0;
+}
+/* The drawer's own switch, at its foot: 目录 / 书签 / 划线 are three views of the
+   same panel, and on a phone leaving the panel to find another one covers the
+   page it was opened over. Only touch renders it (the desktop chrome already
+   carries all three). Fixed by being the last row of a flex column — the body
+   above it is the only part that scrolls. */
+.drawer-switch {
+  display: flex;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.drawer-switch-tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 8px 0 6px;
+  border: none;
+  background: none;
+  color: var(--text-3);
+  font-size: 11px;
+  font-family: var(--font);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.drawer-switch-tab.on {
+  color: var(--accent);
+}
+.drawer-switch-tab:active {
+  opacity: 0.65;
 }
 .drawer-item {
   display: block;
@@ -3012,6 +3187,11 @@ html[data-app-theme='midnight'] .turn-veil-band {
 .wd-result .wd-fail-count {
   color: var(--danger);
 }
+/* A batch the reader ended early: the count is what got through, and saying so
+   keeps it from reading as "the rest failed". */
+.wd-result .wd-result-stopped {
+  color: var(--text-3);
+}
 .wd-result-list {
   flex-basis: 100%;
   margin: 4px 0 0;
@@ -3128,17 +3308,92 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-variant-numeric: tabular-nums;
 }
 
+/* A WebDAV batch bar owns the bottom edge on that page; a toast landing there
+   would sit on the very buttons the reader is reaching for. `:has` keeps this
+   out of the page's own CSS — engines without it simply do not lift the toast. */
+.app:has(.wd-bulk) .toasts {
+  bottom: calc(62px + env(safe-area-inset-bottom));
+}
+
+/* The verbs of a batch import. Pinned to the bottom edge because the file list
+   is what scrolls: with a directory's worth of files picked, 导入选中 sat above
+   the list and had to be scrolled back to. Same construction as
+   `.lib-select-actions` (the shelf's own batch bar), so the two read alike. */
 .wd-bulk {
+  position: fixed;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  z-index: 30;
+  width: 100%;
+  max-width: 1180px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 12px;
-  margin-bottom: 12px;
-  background: var(--accent-soft);
-  border: 1px solid #cddaff;
-  border-radius: 9px;
+  padding: 9px 20px calc(11px + env(safe-area-inset-bottom));
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  box-shadow: 0 -6px 18px rgba(16, 24, 40, 0.06);
   font-size: 13px;
   color: var(--text);
+}
+
+/* The fixed strip covers the last rows otherwise. */
+.wd-has-bulk {
+  padding-bottom: calc(104px + env(safe-area-inset-bottom));
+}
+
+.wd-bulk .btn {
+  flex: none;
+}
+
+/* The file in flight: a count that may not wrap, and a name that must — into
+   an ellipsis, since a WebDAV name can be a whole title page. */
+.wd-progress {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wd-progress-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wd-progress-count {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.wd-progress-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.wd-progress-track {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.wd-progress-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.25s ease;
 }
 
 .wd-list {
@@ -4618,16 +4873,26 @@ html[data-app-theme='midnight'] .turn-veil-band {
 }
 
 /* Wi-Fi 传书 page: switch + live address + QR + transfer counters. */
-.wifi-hero {
+/* Wi-Fi 传书 page: switch + QR + address in one card, so the whole thing fits
+   a 360×758 phone without scrolling. There used to be a hero card, a second
+   card and a row of stat boxes; the counters fell below the fold. */
+.wifi-card {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  margin: 12px 14px;
-  padding: 24px 18px 18px;
+  margin: 12px 14px 0;
+  padding: 18px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--panel);
+}
+
+/* Before it is running the page is one quiet offer: orb, one line of what will
+   happen, and the button that makes it happen. */
+.wifi-off {
+  gap: 10px;
+  padding-top: 26px;
+  padding-bottom: 22px;
   text-align: center;
 }
 
@@ -4635,23 +4900,55 @@ html[data-app-theme='midnight'] .turn-veil-band {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 54px;
-  height: 54px;
-  margin-bottom: 2px;
+  width: 52px;
+  height: 52px;
   color: var(--text-3);
   border: 1px solid var(--border);
   border-radius: 50%;
   background: var(--panel-2);
-  transition:
-    color 0.2s,
-    border-color 0.2s,
-    background 0.2s;
 }
 
-.wifi-orb.on {
-  color: var(--accent);
-  border-color: rgba(47, 107, 255, 0.3);
-  background: var(--accent-soft);
+.wifi-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wifi-desc {
+  max-width: 30em;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-3);
+}
+
+.wifi-toggle {
+  /* .btn is an inline-flex sized to its content; at width:100% the text
+     defaults to flex-start — center it and give the tap target real height. */
+  width: 100%;
+  height: auto;
+  min-height: 46px;
+  margin-top: 6px;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 16px;
+  font-size: 15px;
+  font-weight: 600;
+  border-radius: 12px;
+}
+
+.wifi-toggle svg {
+  flex: none;
+}
+
+/* Running: status on the left, the stop button on the right — no second state
+   line, the dot already says 传书中. */
+.wifi-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
 }
 
 .wifi-state {
@@ -4688,81 +4985,31 @@ html[data-app-theme='midnight'] .turn-veil-band {
   }
 }
 
-.wifi-desc {
-  margin: 6px 0 12px;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: var(--text-3);
-  text-align: left;
-}
-
-.wifi-toggle {
-  /* .btn is an inline-flex sized to its content; at width:100% the text
-     defaults to flex-start — center it and give the tap target real height. */
-  width: 100%;
-  height: auto;
-  min-height: 48px;
-  justify-content: center;
-  gap: 8px;
-  padding: 0 16px;
-  font-size: 15px;
-  font-weight: 600;
-  border-radius: 12px;
-  color: #fff;
-  background: var(--accent);
-  border-color: var(--accent);
-  transition:
-    transform 0.12s ease,
-    background 0.15s ease,
-    border-color 0.15s ease;
-}
-
-.wifi-toggle:hover:not(:disabled) {
-  background: #2559dd;
-  border-color: #2559dd;
-}
-
-.wifi-toggle.on:hover:not(:disabled) {
-  background: var(--panel-2);
-  border-color: var(--border-strong);
-}
-
-.wifi-toggle:active:not(:disabled) {
-  transform: scale(0.98);
-  background: #2559dd;
-  border-color: #2559dd;
-}
-
-.wifi-toggle.on {
+.wifi-stop {
+  /* .btn.sm is 26px — a comfortable mouse target, not a thumb one. */
+  flex: none;
+  height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+  border-radius: 9px;
   color: var(--text-2);
   background: var(--panel-2);
   border-color: var(--border-strong);
 }
 
-.wifi-toggle.on:active:not(:disabled) {
-  background: var(--fill);
-  transform: scale(0.98);
+.wifi-stop:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
-.wifi-toggle svg {
-  flex: none;
-}
-
-.wifi-live {
-  margin: 0 14px;
-  padding: 20px 16px 16px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--panel);
-}
-
+/* The QR is the one thing that has to be big enough to scan across a desk:
+   160px inside a white card that survives the dark theme too (a code needs its
+   white quiet zone whatever the page looks like). */
 .wifi-qr-card {
   position: relative;
-  padding: 12px;
+  width: 180px;
+  height: 180px;
+  margin-top: 14px;
+  padding: 10px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: #fff;
@@ -4771,78 +5018,87 @@ html[data-app-theme='midnight'] .turn-veil-band {
 
 .wifi-qr {
   display: block;
-  width: 168px;
-  height: 168px;
+  width: 160px;
+  height: 160px;
 }
 
 .wifi-qr-loading {
   position: absolute;
-  inset: 12px;
-  width: 168px;
-  height: 168px;
-  border-radius: 4px;
+  inset: 10px;
+  border-radius: 6px;
   background: var(--fill);
   animation: wifi-pulse 1.2s ease-in-out infinite;
 }
 
 .wifi-qr-label {
-  margin-top: 8px;
-  font-size: 11px;
+  margin-top: 10px;
+  font-size: 11.5px;
   color: var(--text-3);
   text-align: center;
 }
 
+.wifi-qr-label.failed {
+  color: var(--warn);
+}
+
 .wifi-url {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 8px 14px;
-  font-size: 15px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px 12px;
+  font-size: 14.5px;
   font-weight: 600;
   font-family: inherit;
   word-break: break-all;
   color: var(--accent);
   border: 1px dashed rgba(47, 107, 255, 0.35);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--accent-soft);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 
 .wifi-url:active {
-  transform: scale(0.98);
+  transform: scale(0.99);
 }
 
 .wifi-hint {
+  margin: 8px 0 0;
   font-size: 11.5px;
   color: var(--text-3);
+  text-align: center;
 }
 
+/* Counters as one line of chips rather than three tall boxes: they are a
+   footnote to the transfer, not the subject of the page. */
 .wifi-stats {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
   margin: 10px 14px 0;
 }
 
 .wifi-stat {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 13px 4px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 7px 11px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 999px;
   background: var(--panel);
+  font-size: 11.5px;
+  color: var(--text-3);
 }
 
 .wifi-stat strong {
-  font-size: 17px;
-}
-
-.wifi-stat span {
-  font-size: 11px;
-  color: var(--text-3);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .wifi-fails {
@@ -4854,6 +5110,15 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-size: 12px;
   color: var(--text-2);
   word-break: break-all;
+}
+
+/* A 1180px-wide card with a 160px QR floating in the middle of it looks like a
+   broken layout, and a left-aligned title over a centred card looks like two
+   columns. On a wide window the whole page keeps the phone's column width. */
+@media (min-width: 700px) {
+  .wifi-page {
+    max-width: 460px;
+  }
 }
 
 /* Bottom action sheets (per-book menu, import chooser). Only reachable from
@@ -4979,6 +5244,14 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-size: 16px;
   color: #7c869a;
   flex: 0 0 auto;
+  position: relative;
+}
+
+/* The same jacket the shelf draws, minus the type: 56px cannot hold a printed
+   title, and the title is in the field right above it. */
+.edit-cover .jacket-title,
+.edit-cover .jacket-mark {
+  display: none;
 }
 
 .edit-cover img {
@@ -5177,6 +5450,43 @@ html[data-app-theme='midnight'] .turn-veil-band {
     gap: 10px;
   }
 
+  /* Density from 排序与视图 replaces that count. The gutter narrows with it so
+     the covers keep the width rather than the gaps. */
+  .grid.cols-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .grid.cols-4 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  /* A ~72px card cannot carry the two-line 13.5px title it was designed for:
+     the type steps down and the body loses its 12px gutters, or four columns
+     reads as four columns of ellipses. */
+  .grid.cols-4 .book-body {
+    padding: 8px 7px 9px;
+    gap: 2px;
+  }
+  .grid.cols-4 .book-title {
+    font-size: 11.5px;
+    line-height: 1.35;
+  }
+  .grid.cols-4 .book-meta,
+  .grid.cols-4 .book-progress {
+    font-size: 10.5px;
+  }
+
+  /* One tag chip is all a narrower card can carry. Two would fit at 101px and
+     not at 76px, but the failure is not graceful: `overflow:hidden` makes a
+     flex item's automatic minimum 0, so both chips shrink and both become
+     "英…". Keep the first — it is still the row that lights up the active
+     filter — and drop the rest, +n counter included. */
+  .grid.cols-3 .book-tag:nth-child(n + 2),
+  .grid.cols-4 .book-tag:nth-child(n + 2) {
+    display: none;
+  }
+
   /* The five action buttons cannot fit under a half-width card: they open
      from the ⋯ instead. */
   .book-actions {
@@ -5242,11 +5552,28 @@ html[data-app-theme='midnight'] .turn-veil-band {
   font-weight: 600;
 }
 
-/* Small section label between the sort keys and the 顺序/倒序 row. */
-.sheet-dir-label {
+/* Small section label inside a sheet, above a group of choices: 方向, 每行显示. */
+.sheet-label {
   padding: 10px 16px 4px;
   font-size: 12px;
   color: var(--text-3);
+}
+
+/* Density chips: a row of pills under their label, dividing the width so each
+   is a full thumb target. They stay in the sheet while the grid behind it
+   re-lays out, so 3 and 4 can be compared in place. */
+.sheet-cols {
+  display: flex;
+  gap: 8px;
+  padding: 4px 16px 14px;
+}
+
+.sheet-cols .sheet-col-chip {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8px 0;
+  text-align: center;
+  font-size: 13.5px;
 }
 
 /* ------------------------------ mobile reader chrome ------------------------------
@@ -5486,6 +5813,30 @@ html[data-app-theme='midnight'] .turn-veil-band {
    left of it, and the row would either wrap or squeeze the label to nothing. */
 .rd-seg.tight button {
   padding: 7px 12px;
+}
+
+/* Four levels (极灵敏 灵敏 标准 稳重) no longer fit beside a label at 360 CSS px
+   — the label wrapped to two lines and its hint to four, on both the Aa sheet
+   and Me→设置. Under 420 px the row stacks instead: the label and its hint take
+   the full width, the segment sits under them sharing that width equally. */
+@media (max-width: 420px) {
+  .rd-set-row.wide-seg,
+  .st-row.wide-seg {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .rd-set-row.wide-seg .rd-seg,
+  .st-row.wide-seg .rd-seg {
+    align-self: stretch;
+  }
+
+  .rd-set-row.wide-seg .rd-seg button,
+  .st-row.wide-seg .rd-seg button {
+    flex: 1 1 0;
+    padding: 8px 6px;
+  }
 }
 .rd-themes {
   display: flex;
@@ -6063,6 +6414,95 @@ html[data-app-theme='midnight'] .turn-veil-band {
   line-height: 1.7;
   color: var(--text-2);
   opacity: 0.75;
+}
+/* The window field needs its explanation right under it: it is the one
+   number the app uses but does NOT send, and a reader who sets it to a value
+   the server does not have will keep getting 400s from the provider. */
+.ai-set-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+  opacity: 0.85;
+}
+.ai-set-hint b {
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* One saved provider per row: the tap target is "use this one", the 编辑
+   button beside it is the only way into the four fields. Splitting the verbs
+   this way is what lets 新增/改名/删除 live inside the dialog — the row keeps
+   a single meaning, which is the rule ADR-43 set for the page itself. */
+.ai-prof-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+}
+.ai-prof-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  /* A thumb, not a mouse: the row must clear 44px on a phone without the
+     padding having to be re-tuned per breakpoint. */
+  min-height: 44px;
+}
+.ai-prof-dot {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--panel);
+}
+.ai-prof-row.on .ai-prof-dot {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 3px var(--panel);
+}
+.ai-prof-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.ai-prof-main b {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.ai-prof-main small {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-prof-on {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: normal;
+  color: var(--accent);
+}
+.ai-prof-test {
+  align-self: flex-start;
+}
+.ai-prof-del {
+  align-self: flex-start;
+  color: var(--danger);
 }
 
 /* --------------------------- AI 底部面板（C 方案） --------------------------- */
@@ -7240,6 +7680,19 @@ html[data-app-theme='midnight'] .turn-veil-band {
      page does, or it visibly trails the voice by one turn. */
 }
 
+/* 听书: the text is an output, not a target. Nothing in this mode wants a
+   selection — the toolbar that follows one floats over the page and over the
+   bar, and a lookup cannot be shown at all without covering the sentence being
+   read. The tap router refuses the gestures as well; this stops the browser
+   from making the selection in the first place, because a selection that is
+   refused afterwards still flashes and still paints ::selection over the text. */
+.reader.listening .reader-content,
+.reader.listening .reader-stage {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 .listen-bar {
   position: fixed;
   left: 50%;
@@ -7359,6 +7812,37 @@ html[data-app-theme='midnight'] .turn-veil-band {
   cursor: pointer;
 }
 
+/* 回到听读位置. Disabled — not hidden — while the page already follows: the
+   control has to be findable before it is needed. */
+.lb-return:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+.lb-return:disabled:active {
+  background: transparent;
+}
+
+/* 360px is the narrow phone this bar has to survive, and it now carries seven
+   controls. The sentence counter is the thing that gives way last, so the
+   chrome around it gets a little tighter rather than the text getting cut. */
+@media (max-width: 400px) {
+  .listen-bar {
+    gap: 0;
+    padding: 6px 4px;
+  }
+  .lb-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .lb-rate {
+    min-width: 34px;
+    padding: 0 4px;
+  }
+  .lb-close {
+    width: 24px;
+  }
+}
+
 /* The tab that starts listening says so while a session is live. */
 .m-tab.listening {
   color: var(--accent);
@@ -7414,6 +7898,13 @@ html[data-app-theme='midnight'] .turn-veil-band {
    than a row of chips: a shelf may be locked, and switching to it may need a
    password, which only a sheet can ask for. */
 
+/* The shelf's title is a control, so it is laid out as one: a single flex item
+   whose own margins decide how much of the row it takes. */
+.page.shell > .lib-head > h1.lib-title {
+  display: flex;
+  align-items: center;
+}
+
 .shelf-pill {
   display: inline-flex;
   align-items: center;
@@ -7426,8 +7917,15 @@ html[data-app-theme='midnight'] .turn-veil-band {
   max-width: calc(100% + 9px);
   min-width: 0;
   /* Negative left margin keeps the text optically on the page's margin: the
-     padding is what makes the pill a target, not what makes it a title. */
-  margin-left: -9px;
+     padding is what makes the pill a target, not what makes it a title.
+     The same holds vertically — the 3px of padding and 1px of border on each
+     side are the hit area, and they used to be paid for by the layout: the
+     shelf's title bar stood 8px taller than 生词本's and AI's, so switching
+     tabs moved the whole grid down by 8px on a desktop (three-rows gate,
+     1280). Pulled back out here; `.lib-title` is a flex column so the negative
+     margins actually count (an inline button's margins do not shrink a line
+     box). */
+  margin: -4px 0 -4px -9px;
   padding: 3px 8px 3px 9px;
   border: 1px solid transparent;
   border-radius: 9px;

@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"epubmaker-desktop/internal/logx"
+	"epubmaker-desktop/internal/netx"
 )
 
 // 听书音色: the online "high quality" engine.
@@ -31,7 +32,6 @@ import (
 // with no notice — which is why it is the OPTIONAL second engine and never the
 // one the reader depends on. The system engine stays the default.
 const (
-	edgeTTSURL     = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
 	edgeTTSToken   = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
 	edgeTTSOrigin  = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
 	edgeTTSVersion = "2-143.0.3650.75"
@@ -43,6 +43,12 @@ const (
 	// two sentences is long enough to be heard.
 	slowSynthMS = 1500
 )
+
+// edgeEndpoint is where the voice is dialled. A variable rather than a constant
+// of the URL builder because the tests stand their own server in its place: the
+// handshake count is the one number that says whether a session reuses its
+// connection, and that has to be measured without Microsoft in the loop.
+var edgeEndpoint = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
 
 // EdgeVoice is one selectable online voice, as the settings sheet lists it.
 type EdgeVoice struct {
@@ -109,23 +115,88 @@ func (b *Backend) TtsEdge(text, voice string, rate float64) (out string, err err
 		}
 	}()
 
-	// 45s: a cold connection plus a long sentence. A sentence that takes longer
-	// than this is not worth waiting for — the caller reports it and moves on.
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	// 20s: the hard ceiling on one sentence, cold dial and transfer included. It
+	// is not the thing that notices a turn nobody is answering — edgeFirstFrame
+	// does that — so it can stay generous.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	conn, _, err := websocket.Dial(ctx, edgeURL(), &websocket.DialOptions{
-		HTTPHeader: edgeHeaders(),
-		// ProxyFromEnvironment so a desktop behind a proxy works; a phone has
-		// none set and connects directly.
-		HTTPClient: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
-	})
+	conn, err := edgeLease(ctx)
 	if err != nil {
 		return "", fmt.Errorf("连接语音服务失败: %w", err)
 	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(8 << 20)
+	out, err = edgeSynth(ctx, conn, voice, rate, text)
+	if err == nil {
+		edgeReturn(conn)
+		return out, nil
+	}
+	conn.close()
+	// A kept connection is warm but not guaranteed alive — the endpoint recycles
+	// idle ones — so a failure on the lease gets one fresh dial. One, not a loop:
+	// a network that is really gone must be reported, not retried in circles.
+	fresh, dialErr := edgeDial(ctx)
+	if dialErr != nil {
+		return "", fmt.Errorf("%w（重拨也失败: %v）", err, dialErr)
+	}
+	out, err = edgeSynth(ctx, fresh, voice, rate, text)
+	if err != nil {
+		fresh.close()
+		return "", err
+	}
+	edgeReturn(fresh)
+	return out, nil
+}
 
+// edgeLease takes an idle connection, or dials a new one when there is none.
+func edgeLease(ctx context.Context) (*edgeConn, error) {
+	select {
+	case e := <-edgeIdle:
+		if time.Since(e.opened) < edgeConnMaxAge {
+			return e, nil
+		}
+		e.close()
+	default:
+	}
+	return edgeDial(ctx)
+}
+
+// edgeReturn puts a connection back for the next sentence, or closes it when it
+// is too old to trust or the pool is full.
+func edgeReturn(e *edgeConn) {
+	if e == nil {
+		return
+	}
+	if time.Since(e.opened) >= edgeConnMaxAge {
+		e.close()
+		return
+	}
+	select {
+	case edgeIdle <- e:
+	default:
+		e.close()
+	}
+}
+
+func edgeDial(ctx context.Context) (*edgeConn, error) {
+	conn, _, err := websocket.Dial(ctx, edgeURL(), &websocket.DialOptions{
+		HTTPHeader: edgeHeaders(),
+		HTTPClient: &http.Client{Transport: netx.Transport(false)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(8 << 20)
+	return &edgeConn{c: conn, opened: time.Now()}, nil
+}
+
+// edgeSynth is one turn on an open connection: the speech.config frame, the
+// ssml frame, then audio until turn.end.
+//
+// The request id is matched on the way in as well as out: a connection that
+// served the previous sentence can still deliver a late frame of it, and on a
+// shared connection that frame would be read as this sentence's audio.
+func edgeSynth(ctx context.Context, e *edgeConn, voice string, rate float64, text string) (string, error) {
+	conn := e.c
 	reqID := randHex(16)
 	if err := writeEdgeText(ctx, conn, "X-Timestamp:"+edgeStamp()+"\r\n"+
 		"Content-Type:application/json; charset=utf-8\r\n"+
@@ -145,19 +216,45 @@ func (b *Backend) TtsEdge(text, voice string, rate float64) (out string, err err
 	}
 
 	var audio []byte
+	// The first frame is what proves this turn is being served. A socket can be
+	// open, have swallowed the request, and never speak: an idle connection the
+	// endpoint has quietly dropped, a half-open TCP the phone's radio lost while
+	// it slept. Nothing on that socket returns a read error by itself, so waiting
+	// on the sentence's whole budget is how a dead turn turns into silence you
+	// can hear — 8174ms and then 45033ms in the 2026-11-16 log, which together
+	// held the prefetch window for over a minute.
+	readCtx, firstFrame := context.WithTimeout(ctx, edgeFirstFrame)
+	defer firstFrame()
+	waiting := true
 	for {
-		typ, data, err := conn.Read(ctx)
+		typ, data, err := conn.Read(readCtx)
 		if err != nil {
 			if len(audio) > 0 {
 				// The stream can be cut after the last audio frame; what was
 				// received is still a playable mp3.
 				break
 			}
+			if waiting {
+				return "", fmt.Errorf("语音服务没有回音: %w", err)
+			}
 			return "", fmt.Errorf("语音服务无响应: %w", err)
 		}
+		if waiting {
+			// Anything at all — turn.start, the first audio frame — means the
+			// connection is alive, so the rest of the turn gets the full budget.
+			waiting = false
+			readCtx = ctx
+			firstFrame()
+		}
 		if typ == websocket.MessageBinary {
-			if chunk, ok := edgeAudioChunk(data); ok {
-				audio = append(audio, chunk...)
+			if chunk, header, ok := edgeAudioChunk(data); ok {
+				// A frame that names another turn is a leftover of the sentence
+				// this connection served before; frames that name no turn at
+				// all are accepted, since the header set is the endpoint's call,
+				// not ours.
+				if !strings.Contains(header, "X-RequestId:") || strings.Contains(header, reqID) {
+					audio = append(audio, chunk...)
+				}
 			}
 			continue
 		}
@@ -175,7 +272,65 @@ func (b *Backend) TtsEdge(text, voice string, rate float64) (out string, err err
 
 func edgeURL() string {
 	return fmt.Sprintf("%s?TrustedClientToken=%s&ConnectionId=%s&Sec-MS-GEC=%s&Sec-MS-GEC-Version=%s",
-		edgeTTSURL, edgeTTSToken, randHex(16), edgeTokenV2(time.Now().Unix(), edgeTTSToken), edgeTTSVersion)
+		edgeEndpoint, edgeTTSToken, randHex(16), edgeTokenV2(time.Now().Unix(), edgeTTSToken), edgeTTSVersion)
+}
+
+/* ----------------------------- connection reuse -----------------------------
+   A sentence used to cost a whole connection: DNS, TCP, TLS and the WebSocket
+   upgrade, per sentence, for the length of a listening session. On a warm
+   network that is the 1.5s floor every "edge slow" line shows; with the screen
+   off it is 9-14s, because the radio has to wake for each of the four dials the
+   prefetch window fires at once. The endpoint keeps serving requests on an open
+   connection (one ssml frame in, one turn's audio out, repeat), so the dial is
+   paid once and the rest of the chapter rides on it.
+
+   A tiny pool, not a single connection: the player prefetches several sentences
+   concurrently, and two writers on one WebSocket interleave their frames — each
+   caller would read the other's audio. A connection is leased to one caller at
+   a time and put back afterwards. */
+
+const (
+	// edgePoolMax is how many connections may sit idle. The player's window is
+	// four sentences, so three is enough to cover a burst and small enough that
+	// walking away leaves nothing to clean up.
+	edgePoolMax = 3
+	// edgeConnMaxAge retires a connection before the handshake token behind its
+	// URL (Sec-MS-GEC, bucketed per five minutes) can age out. Unknown endpoint:
+	// a connection that lived too long is more likely to be refused than
+	// reused, and re-dialling once every few minutes costs nothing.
+	edgeConnMaxAge = 4 * time.Minute
+	// edgeFirstFrame is how long a turn may go without answering at all. A warm
+	// sentence starts streaming well inside a second (the slowest in the
+	// 2026-11-16 log is 1002ms end to end), so this is a connection question,
+	// not a speed one: past it the turn is assumed to be on a socket that will
+	// never speak, and one redial is far cheaper than the silence.
+	edgeFirstFrame = 2500 * time.Millisecond
+)
+
+type edgeConn struct {
+	c      *websocket.Conn
+	opened time.Time
+}
+
+func (e *edgeConn) close() {
+	if e != nil && e.c != nil {
+		e.c.CloseNow()
+	}
+}
+
+var edgeIdle = make(chan *edgeConn, edgePoolMax)
+
+// resetEdgePool drops every idle connection. Tests move the endpoint between
+// cases; a warm connection to the previous server would be inherited.
+func resetEdgePool() {
+	for {
+		select {
+		case e := <-edgeIdle:
+			e.close()
+		default:
+			return
+		}
+	}
 }
 
 func edgeHeaders() http.Header {
@@ -189,6 +344,8 @@ func edgeHeaders() http.Header {
 	return h
 }
 
+// edgeStamp is the Date header the endpoint expects, in the one format it
+// accepts.
 func edgeStamp() string {
 	return time.Now().UTC().Format("Mon Jan 02 2006 15:04:05 GMT+0000 (Coordinated Universal Time)")
 }
@@ -198,19 +355,21 @@ func writeEdgeText(ctx context.Context, conn *websocket.Conn, msg string) error 
 }
 
 // edgeAudioChunk pulls the mp3 bytes out of a binary frame: a 2-byte big-endian
-// header length, the ASCII headers, then the audio.
-func edgeAudioChunk(data []byte) ([]byte, bool) {
+// header length, the ASCII headers, then the audio. The headers come back too,
+// because they name the turn the audio belongs to — see edgeSynth.
+func edgeAudioChunk(data []byte) (audio []byte, header string, ok bool) {
 	if len(data) < 2 {
-		return nil, false
+		return nil, "", false
 	}
 	hlen := int(binary.BigEndian.Uint16(data[:2]))
 	if hlen <= 0 || 2+hlen > len(data) {
-		return nil, false
+		return nil, "", false
 	}
-	if !strings.Contains(string(data[2:2+hlen]), "Path:audio") {
-		return nil, false
+	h := string(data[2 : 2+hlen])
+	if !strings.Contains(h, "Path:audio") {
+		return nil, "", false
 	}
-	return data[2+hlen:], true
+	return data[2+hlen:], h, true
 }
 
 func bytesHasPath(data []byte, path string) bool {

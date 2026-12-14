@@ -1,6 +1,6 @@
 {
   "name": "epubmaker",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "EPUB 电子书维护与生成工具（本地桌面应用，Go + Wails）",
   "workspaces": [
@@ -13,7 +13,8 @@
     "build:app": "powershell -NoProfile -ExecutionPolicy Bypass -File run.ps1 build",
     "build:app:nsis": "powershell -NoProfile -ExecutionPolicy Bypass -File run.ps1 nsis",
     "format": "prettier --write web",
-    "format:check": "prettier --check web"
+    "format:check": "prettier --check web",
+    "test:e2e": "node web/e2e/run.cjs"
   },
   "engines": {
     "node": ">=20"

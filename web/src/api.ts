@@ -130,6 +130,24 @@ export interface AIPreset {
   model: string;
   /** e.g. "本地运行，密钥可留空" */
   note?: string;
+  /** Only set when the provider/model actually says it (Ollama's 4096,
+   *  moonshot-v1-8k). Anything else is left to the app's default. */
+  contextLength?: number;
+}
+
+/** One saved provider configuration — a row of the settings list. */
+export interface AIProfileView {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  /** Whether a key is stored for this one (it is never sent to the page). */
+  keySet: boolean;
+  /** Last four characters of its key, e.g. "…9f2a". */
+  keyHint: string;
+  /** This model's context window in tokens; 0 means the app default. It is a
+   *  client-side budget, never sent to the provider. */
+  contextLength: number;
 }
 
 /**
@@ -137,6 +155,8 @@ export interface AIPreset {
  * the frontend — only whether one is stored and its last four characters.
  */
 export interface AIConfigView {
+  /** The active profile's address, denormalised for callers that only ask
+   *  "what is in force" (the reader's guide, the 我的 row). */
   baseUrl: string;
   model: string;
   keySet: boolean;
@@ -144,7 +164,14 @@ export interface AIConfigView {
   keyHint: string;
   /** Whether a call can be made at all (address + model filled in). */
   configured: boolean;
+  /** The active profile's window and the value a blank form field means. */
+  contextLength: number;
+  contextLengthDefault: number;
   presets: AIPreset[];
+  /** Every saved configuration, in its own order. */
+  profiles: AIProfileView[];
+  /** The one in force; '' when none is. */
+  activeId: string;
   /** The reader's standing prompt for hand-made chats; '' means the default. */
   chatSystem: string;
   /** The built-in default, for the placeholder and the 恢复默认 button. */
@@ -780,20 +807,12 @@ export async function pickDictFile(): Promise<string | null> {
   return path || null;
 }
 
-export function downloadDataUrl(filename: string, dataUrl: string): void {
-  const a = document.createElement('a');
-  a.href = dataUrl;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-}
-
 /**
  * Whether this host can hand a file to the Android share sheet: only the
  * Android runtime injects EpubMakerNative (the v3 runtime owns window.wails,
- * so the export surface got its own name). A desktop or a plain browser
- * preview has no such object and keeps the download flow.
+ * so the export surface got its own name). A desktop has no such object and
+ * takes the native save dialog instead — an ACTION_SEND intent needs a real
+ * file behind a FileProvider, which is why the phone cannot use it.
  */
 export function canShareEpubFile(): boolean {
   return typeof (window as any).EpubMakerNative?.shareExport === 'function';
@@ -802,6 +821,28 @@ export function canShareEpubFile(): boolean {
 /** Opens the system share sheet for a built EPUB file (Android only). */
 export function shareEpubFile(path: string, filename: string): void {
   (window as any).EpubMakerNative.shareExport(path, filename);
+}
+
+/**
+ * Holds the screen on (听书) or lets it sleep again. Android only; a desktop has
+ * no such object, and there the call is simply nothing.
+ *
+ * The screen is the only lever that keeps a reading page *alive*: the phone's
+ * foreground service and wake lock keep the process running, but a WebView
+ * whose screen went off is a frozen WebView, and a frozen page cannot ask for
+ * the next sentence. Both engines suffer it — the system engine's queue lives
+ * in the bridge and survives a freeze, but the page still has to hand over the
+ * next chapter, and the online voice plays through an <audio> element that only
+ * the page can feed.
+ */
+export function setKeepAwake(on: boolean): void {
+  const bridge = (window as any).EpubMakerNative;
+  if (typeof bridge?.setKeepAwake !== 'function') return;
+  try {
+    bridge.setKeepAwake(on ? 1 : 0);
+  } catch {
+    /* the screen flag is a courtesy to the reading, never a dependency */
+  }
 }
 
 export const api = {
@@ -970,8 +1011,11 @@ export const api = {
     deleteSource: boolean,
   ) => call<Book[]>('SplitBook', bookId, parts, deleteSource),
 
-  /** Builds the EPUB and returns it inline as { filename, dataUrl }. */
-  exportBook: (bookId: string) => call<{ filename: string; dataUrl: string }>('ExportBook', bookId),
+  /** Asks for a destination with the native save dialog and builds the EPUB
+   * straight into it. `cancelled` is an answer, not an error — the reader
+   * closed the dialog and there is nothing to report. */
+  exportBookTo: (bookId: string) =>
+    callApp<{ path?: string; filename?: string; cancelled?: boolean }>('ExportBookTo', bookId),
 
   /** Builds the EPUB into the app's export staging dir and answers with the
    * absolute path plus its file name — the phone's share sheet needs a real
@@ -1105,16 +1149,45 @@ export const api = {
 
   /* ---------------- AI (0.4): BYOK provider, three grounded abilities ---------------- */
 
-  /** The AI settings with the key masked. Throws when the settings file is unreadable. */
+  /** The AI settings with every key masked. Throws when the settings file is unreadable. */
   aiConfig: () => call<AIConfigView>('GetAIConfig'),
 
-  /** Stores the settings. A blank key keeps the stored one (model-only change);
-   *  a blank chatSystem restores the built-in default prompt. */
-  saveAIConfig: (baseUrl: string, apiKey: string, model: string, chatSystem: string) =>
-    call<boolean>('SaveAIConfig', baseUrl, apiKey, model, chatSystem),
+  /** Creates (blank id) or updates one provider configuration, returning the
+   *  stored row. A blank key keeps the stored one; a blank name resolves to the
+   *  provider's name. contextLength 0 means the app's default window. */
+  aiSaveProfile: (
+    id: string,
+    name: string,
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    contextLength: number,
+  ) => call<AIProfileView>('AISaveProfile', id, name, baseUrl, apiKey, model, contextLength),
 
-  /** One tiny real call against the stored settings; reports, never throws. */
-  aiTestConnection: () => call<{ ok: boolean; reply?: string; error?: string }>('AITestConnection'),
+  /** Removes one configuration; the active role moves to whatever is left. */
+  aiDeleteProfile: (id: string) => call<boolean>('AIDeleteProfile', id),
+
+  /** Makes this configuration the one every AI call uses. */
+  aiActivateProfile: (id: string) => call<boolean>('AIActivateProfile', id),
+
+  /** One tiny real call against the values in the form, so a key can be
+   *  tested before it is saved. A blank key falls back to that profile's
+   *  stored one. Reports, never throws. */
+  aiTestProfile: (
+    id: string,
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    contextLength: number,
+  ) =>
+    call<{ ok: boolean; reply?: string; error?: string }>(
+      'AITestProfile',
+      id,
+      baseUrl,
+      apiKey,
+      model,
+      contextLength,
+    ),
 
   /** Stores the standing prompt for hand-made chats. A blank text restores
    *  the built-in default. */
@@ -1216,4 +1289,9 @@ export const api = {
   /** Records something the WebView saw — a JS error, a route change. Never throws. */
   logClient: (level: string, cat: string, message: string, detail: string) =>
     call<boolean>('LogClient', level, cat, message, detail),
+
+  /** The same, for lines that repeat on a timer: file only, never the ring the
+   *  settings page scrolls. See logx.LevelTrace. */
+  logTrace: (cat: string, message: string, detail: string) =>
+    call<boolean>('LogClientTrace', cat, message, detail),
 };

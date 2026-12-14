@@ -26,14 +26,31 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"epubmaker-desktop/internal/netx"
 )
 
 // chatPath is appended to a base URL that does not already name the endpoint.
 const chatPath = "/chat/completions"
 
-// requestTimeout bounds one request (red line 2b: a hung provider must not
-// hang the app). It is a var so tests can shorten it.
-var requestTimeout = 15 * time.Second
+// Two bounds, because the two kinds of provider fail differently (red line
+// 2b: a hung provider must not hang the app). A hosted API answers in a few
+// seconds or is broken. A self-hosted model may spend a minute loading its
+// weights before it emits the first token — 15s cut off a perfectly healthy
+// Ollama request mid-inference, and the error ("context deadline exceeded")
+// was read as a context-window problem. Both are vars so tests can shorten
+// them instead of sleeping.
+var (
+	requestTimeout      = 15 * time.Second
+	localRequestTimeout = 120 * time.Second
+)
+
+func timeoutFor(baseURL string) time.Duration {
+	if IsLocalBaseURL(baseURL) {
+		return localRequestTimeout
+	}
+	return requestTimeout
+}
 
 // ErrNotConfigured says the user has not filled in provider settings.
 var ErrNotConfigured = errors.New("ai provider not configured")
@@ -48,6 +65,10 @@ type Config struct {
 	APIKey     string `json:"apiKey"`
 	Model      string `json:"model"`
 	ChatSystem string `json:"chatSystem,omitempty"`
+	// ContextLength is the model's context window in tokens. It is a budget
+	// for trimming prompts on this side, never a field in the request; zero
+	// means DefaultContextLength. See budget.go for why.
+	ContextLength int `json:"contextLength,omitempty"`
 }
 
 // Configured reports whether the config can make a call. Blank counts as
@@ -85,25 +106,17 @@ type Client struct {
 	maxTokens   int
 }
 
-// DefaultMaxTokens bounds one answer. It is a cap, not a target: providers bill
-// the tokens actually produced, so a generous ceiling costs nothing.
-//
-// 1024 was too tight for the sentence parser, whose answer is a JSON object
-// with a segment per clause, and it is definitely too tight for a provider
-// whose "flash" model reasons first and answers second — the whole budget can
-// go to the reasoning, and the reader sees "AI 没有返回内容" for a request that
-// actually succeeded. The number is high enough for the longest grounded answer
-// this app asks for and still bounded (red line 2b).
-const DefaultMaxTokens = 4096
-
-// NewClient builds a client for cfg with the app's defaults.
+// NewClient builds a client for cfg with the app's defaults. Both the
+// deadline and the answer cap come from the profile: a 4K local model must
+// not be given a 4096-token answer cap and a 15s deadline that assume a
+// hosted 128K model.
 func NewClient(cfg Config) *Client {
 	return &Client{
 		cfg:         cfg,
-		http:        &http.Client{},
-		timeout:     requestTimeout,
+		http:        &http.Client{Transport: netx.Transport(false)},
+		timeout:     timeoutFor(cfg.BaseURL),
 		temperature: 0.2, // low: these prompts pick from given material, not invent
-		maxTokens:   DefaultMaxTokens,
+		maxTokens:   AnswerTokensFor(cfg.ContextWindow()),
 	}
 }
 

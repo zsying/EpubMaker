@@ -5,7 +5,6 @@ package webdav
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 
 	"epubmaker-desktop/internal/config"
 	"epubmaker-desktop/internal/epub"
+	"epubmaker-desktop/internal/netx"
 	"epubmaker-desktop/internal/storage"
 )
 
@@ -215,18 +215,37 @@ func base64Encode(b []byte) string {
 	return out.String()
 }
 
-func httpClient(conn Connection) *http.Client {
+// Timeouts are variables so a test can shrink them; nothing writes them at
+// runtime.
+//
+// A PROPFIND answers in milliseconds even on a slow NAS, so half a minute is
+// already generous. A download is bounded by size instead: a 200 MB book over
+// hotel wifi must not be cut off halfway, but a server that never answers must
+// not keep the call pending forever either — before this, both paths used
+// http.DefaultClient, which has no timeout at all, and a dead server left the
+// reader looking at a spinner with no way out.
+var (
+	propfindTimeout = 30 * time.Second
+	downloadTimeout = 10 * time.Minute
+)
+
+// Transports are shared so connections are reused: the insecure one used to be
+// built per request, which was one TLS handshake per file. They also prefer
+// IPv4 out of netx, which is why a sync no longer dies with "connection reset
+// by peer" on a mobile route that resets the TLS hello.
+var (
+	plainTransport    = netx.Transport(false)
+	insecureTransport = netx.Transport(true)
+)
+
+func httpClient(conn Connection, timeout time.Duration) *http.Client {
 	if conn.Insecure {
-		return &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			},
-		}
+		return &http.Client{Transport: insecureTransport, Timeout: timeout}
 	}
-	return http.DefaultClient
+	return &http.Client{Transport: plainTransport, Timeout: timeout}
 }
 
-func doRequest(conn Connection, method, target string, body io.Reader, headers map[string]string) (*http.Response, error) {
+func doRequest(conn Connection, method, target string, timeout time.Duration, body io.Reader, headers map[string]string) (*http.Response, error) {
 	req, err := http.NewRequest(method, target, body)
 	if err != nil {
 		return nil, err
@@ -237,7 +256,9 @@ func doRequest(conn Connection, method, target string, body io.Reader, headers m
 	for k, v := range authHeader(conn) {
 		req.Header.Set(k, v)
 	}
-	return httpClient(conn).Do(req)
+	// Client.Timeout covers reading the body too, which is what a download
+	// needs; a context would have to outlive this call to do the same.
+	return httpClient(conn, timeout).Do(req)
 }
 
 func parsePropfind(xmlStr, baseURL, requestedPath string) []Entry {
@@ -361,7 +382,7 @@ func sortEntries(entries []Entry) {
 // TestWebDav probes connectivity with a Depth:0 PROPFIND.
 func TestWebDav(conn Connection) (TestResult, error) {
 	target := resolveURL(conn.BaseURL, "")
-	res, err := doRequest(conn, "PROPFIND", target, bytes.NewReader([]byte(propfindBody)), map[string]string{
+	res, err := doRequest(conn, "PROPFIND", target, propfindTimeout, bytes.NewReader([]byte(propfindBody)), map[string]string{
 		"Depth":        "0",
 		"Content-Type": "application/xml; charset=utf-8",
 	})
@@ -389,7 +410,7 @@ func TestWebDav(conn Connection) (TestResult, error) {
 // ListWebDav lists the entries of a remote directory (Depth:1).
 func ListWebDav(conn Connection, dirPath string) ([]Entry, error) {
 	target := resolveURL(conn.BaseURL, dirPath)
-	res, err := doRequest(conn, "PROPFIND", target, bytes.NewReader([]byte(propfindBody)), map[string]string{
+	res, err := doRequest(conn, "PROPFIND", target, propfindTimeout, bytes.NewReader([]byte(propfindBody)), map[string]string{
 		"Depth":        "1",
 		"Content-Type": "application/xml; charset=utf-8",
 	})
@@ -413,7 +434,7 @@ func ListWebDav(conn Connection, dirPath string) ([]Entry, error) {
 // DownloadWebDavFile streams a remote file to destPath on disk.
 func DownloadWebDavFile(conn Connection, filePath, destPath string) error {
 	target := resolveURL(conn.BaseURL, filePath)
-	res, err := doRequest(conn, "GET", target, nil, nil)
+	res, err := doRequest(conn, "GET", target, downloadTimeout, nil, nil)
 	if err != nil {
 		return &ErrInvalidConn{Msg: fmt.Sprintf("下载失败：%s", err.Error())}
 	}

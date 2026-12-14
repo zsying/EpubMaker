@@ -37,6 +37,13 @@ const (
 	LevelInfo  = "info"
 	LevelWarn  = "warn"
 	LevelError = "error"
+	// LevelTrace is for entries that belong in the file but not in the ring: the
+	// reader's heartbeat writes one every fifteen seconds, and four a minute
+	// would fill the 300-entry window the settings page scrolls in under an hour
+	// — pushing out the failure the heartbeat exists to explain. Trace entries
+	// are written to disk (that is what a freeze is diagnosed from) and skipped
+	// when the ring is filled, both live and from the tail at startup.
+	LevelTrace = "trace"
 )
 
 const (
@@ -178,6 +185,9 @@ func loadTailLocked() {
 		if json.Unmarshal([]byte(ln), &e) != nil {
 			continue
 		}
+		if e.Level == LevelTrace {
+			continue // file-only; see LevelTrace
+		}
 		appendRingLocked(e)
 	}
 }
@@ -224,6 +234,28 @@ func Event(level, cat, msg string, kv ...string) {
 	if !enabled {
 		return
 	}
+	e := newEntry(level, cat, msg, kv)
+	if len(entries) == 0 {
+		e.Data = withEnv(e.Data)
+	}
+	appendRingLocked(e)
+	writeLocked(e)
+}
+
+// Trace records an entry in the file only. Same shape and same switch as Event;
+// the difference is that it never enters the in-memory ring, so a line written
+// every fifteen seconds cannot age out the rest of the session. See LevelTrace.
+func Trace(cat, msg string, kv ...string) {
+	mu.Lock()
+	defer mu.Unlock()
+	ensureLocked()
+	if !enabled {
+		return
+	}
+	writeLocked(newEntry(LevelTrace, cat, msg, kv))
+}
+
+func newEntry(level, cat, msg string, kv []string) Entry {
 	e := Entry{
 		Time:  time.Now().Format(timeLayout),
 		Level: level,
@@ -236,11 +268,7 @@ func Event(level, cat, msg string, kv ...string) {
 			e.Data[kv[i]] = clip(kv[i+1], valueLimit)
 		}
 	}
-	if len(entries) == 0 {
-		e.Data = withEnv(e.Data)
-	}
-	appendRingLocked(e)
-	writeLocked(e)
+	return e
 }
 
 // withEnv stamps the first entry of a session with the facts a bug report

@@ -12,8 +12,13 @@ import {
   MODE_KEY,
   TURN_SENSITIVITY_KEY,
   TURN_SENSITIVITY_LEVELS,
+  TAP_TURN_KEY,
+  TAP_TURN_PCT,
+  KEEP_AWAKE_KEY,
   appTheme,
   applyAppTheme,
+  keepAwakeEnabled,
+  tapTurnEnabled,
   turnLevelPct,
   turnSensitivity,
   type AppTheme,
@@ -55,6 +60,10 @@ export default function Settings() {
   );
   const [theme, setTheme] = useState<AppTheme>(() => appTheme());
   const [turnSens, setTurnSens] = useState<TurnSensitivity>(turnSensitivity);
+  // Same switch as the Aa sheet; the reader reads the key on mount.
+  const [tapTurn, setTapTurn] = useState(tapTurnEnabled);
+  // Default ON — see keepAwakeEnabled: off is for pocket listening.
+  const [keepAwake, setKeepAwake] = useState(keepAwakeEnabled);
   // Default ON: without it an EPUB's own font-family beats the picked face.
   const [override, setOverride] = useState(() => localStorage.getItem(FONT_OVERRIDE_KEY) !== '0');
   // The diagnostic log's switch lives here; its entries are on their own page.
@@ -84,7 +93,9 @@ export default function Settings() {
 
   return (
     <div className="page settings-page">
-      <SubHeader title="设置" />
+      {/* 设置 lives under 我的, so that is also where a back press goes when the
+          page was opened cold and has no history behind it. */}
+      <SubHeader title="设置" backTo="/me" />
 
       <div className="st-grp">
         <div className="st-grp-title">外观</div>
@@ -194,10 +205,59 @@ export default function Settings() {
             </div>
           </div>
 
+          {/* Tapping the page's edges instead of dragging them. Off is a real
+              option here, not a broken state: it is the one thing that makes a
+              stray thumb on the margin harmless. */}
+          <div className="st-row">
+            <span className="st-lb">
+              点两侧翻页
+              <small>左右各 {TAP_TURN_PCT}% 点一下翻页，关掉可防误触</small>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={tapTurn}
+              aria-label="点两侧翻页"
+              className={`rd-switch${tapTurn ? ' on' : ''}`}
+              onClick={() => {
+                const next = !tapTurn;
+                localStorage.setItem(TAP_TURN_KEY, next ? '1' : '0');
+                setTapTurn(next);
+              }}
+            >
+              <span className="rd-switch-knob" />
+            </button>
+          </div>
+
+          {/* 听书 holds the screen on. This is the one setting that decides
+              whether a phone can keep reading in the dark at all: with the
+              screen off the page is frozen and the online voice simply stops.
+              On by default; off is for a pocket, where the screen is wasted. */}
+          <div className="st-row">
+            <span className="st-lb">
+              听书时保持屏幕常亮
+              <small>息屏后页面会停读；放口袋里听可关掉省电</small>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={keepAwake}
+              aria-label="听书时保持屏幕常亮"
+              className={`rd-switch${keepAwake ? ' on' : ''}`}
+              onClick={() => {
+                const next = !keepAwake;
+                localStorage.setItem(KEEP_AWAKE_KEY, next ? '1' : '0');
+                setKeepAwake(next);
+              }}
+            >
+              <span className="rd-switch-knob" />
+            </button>
+          </div>
+
           {/* Same key and same levels as the reader's Aa sheet. The hint is a
               share of the page, not a pixel count: this page has no spread to
               measure, and the fraction is what carries across screen sizes. */}
-          <div className="st-row">
+          <div className="st-row wide-seg">
             <span className="st-lb">
               翻页灵敏度
               <small>横向拖过 {turnLevelPct(turnSens)}% 页宽才翻页</small>

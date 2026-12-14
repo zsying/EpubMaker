@@ -178,7 +178,7 @@
 书架一直写着"拖入 epub"，但实现是 `onDrop` 里 `preventDefault()` 之后调用
 `SelectEpubFiles` —— 也就是拖完弹一个文件选择框，等于没导入。原因不是懒：webview 的
 drop 事件里只有 `File` 对象，**没有文件系统路径**，而这个应用的导入是"从磁盘读"，
-从来没有上传通道（见红线 2）。所以在纯前端里那份拖进来的数据是读不出来的。
+从来没有上传通道（见红线 7）。所以在纯前端里那份拖进来的数据是读不出来的。
 
 现在的路径：`main.go` 打开 `DragAndDrop.EnableFileDrop`，Wails 把 drop 坐标与
 WebView2 的 additional objects 交给 Go 侧解析成绝对路径，再以 `wails:file-drop`
@@ -236,7 +236,7 @@ drop 仍然会毁掉页面。
 | 操作步数 | 1 次点击 | 2 次（点按钮 + 看面板，可滑动关闭） |
 | 词卡负担 | 结果让词卡变长 | 保持轻量，和现在一样高 |
 | 长内容适配 | 义项高亮、结构化拆解排不开 | 面板 76% 高，结构化展示 |
-| 手势风险 | 无新增 | 模态需排除 swipe 翻页（红线 5f，抽屉已有先例） |
+| 手势风险 | 无新增 | 模态需排除 swipe 翻页（红线 16，抽屉已有先例） |
 | 实现成本 | 只改 dict-card | 新增面板组件（三个 surface 复用） |
 
 「一步看完」让位于「长内容展得开」：拆解输出是结构化的，卡内一行行排会挤；
@@ -252,7 +252,7 @@ drop 仍然会毁掉页面。
 ### 隐私确认：每次问
 
 导读是唯一发送整章正文的功能，不提供「记住选择」——每次发送前都明示
-（字数 + 服务商），这是红线 2a「显式动作」在正文尺度上的执行方式。
+（字数 + 服务商），这是红线 7(a)「显式动作」在正文尺度上的执行方式。
 其余能力只发单词/句子，不需要额外确认。
 
 **实现期修正（0.4 收尾）：确认框先做配置预检。** 没有配置时弹「还没有配置」
@@ -273,11 +273,11 @@ drop 仍然会毁掉页面。
 
 ### 红线对照
 
-- 2a 显式触发：全部能力都是点击触发，无任何打开页面即请求；
-- 2 无 HTTP：前端只调 `Backend.AI*` 绑定，二进制内联 base64 的老规矩不变；
-- 2b 超时：单次 15s 上限，失败 UI 给重试、**不写墓碑**——与 `FillVocabGlosses`
+- `7(a)` 显式触发：全部能力都是点击触发，无任何打开页面即请求；
+- 无 HTTP（红线 7）：前端只调 `Backend.AI*` 绑定，二进制内联 base64 的老规矩不变；
+- `7(b)` 超时：单次 15s 上限，失败 UI 给重试、**不写墓碑**——与 `FillVocabGlosses`
   的区别：那是不存在的词（写墓碑避免重问），这是网络故障（下次还该能重来）；
-- 2c 落缓存：新表 `ai_cache`，key = 精确提示词 hash；**只有非空回答落缓存**
+- `7(c)` 落缓存：新表 `ai_cache`，key = 精确提示词 hash；**只有非空回答落缓存**
   （实现期修正：空回答也不写墓碑——空回答是软失败，「重试」按钮必须永远真实，
   空回答走缓存会让用户以为已经问过了）。网络/HTTP 故障同样不写。
   二次查看零延迟、离线可回看。
@@ -947,6 +947,16 @@ class 碰撞构造章全部正常分栏；`pageturn-chapter` 29/29、`pageturn-d
 二字的作用是**分清分母**（本章页数 vs 整本书），不是「它按章算」。章被当作等长，所以它是
 估计值。
 
+书架徽标走同一口径，但"页内比例"得从落库的位置反推：阅读器存的是**当前页的首字符**，翻到
+最后一页时 offset 也只到章长的 ~87%（《告别百年》1907/2183，第 7/7 页）。`ListProgress` 若只取
+`idx/count`，13 章的书就永远停在 12/13 = 92%。现在按 `floor(offset/chapterChars * pageCount) + 1`
+折出**已读页数**，最后一页算完整，读到「后记」末尾才是 100%。门禁 `TestListProgressFinishesOnTheLastPage`。
+
+阅读器页脚随后也对齐到同一口径：paged 的"页内比例"改为 `(pageIndex + 1)/pageCount`（屏上这页
+已读），末章末页同样 100%。scroll 没有页图、`pageCount` 只是占位，仍按章索引计，否则一进章就
+跳整章（手机上 scroll 的 chrome 本来也不显示份额）。门禁 `progress-percent` 8 项钉住首屏非满、
+章内递增、末页 100%、退页回落；真机《告别百年》第 7/7 页 100%、第 6/7 页 99%。
+
 **回归：** 四个页面在 390×844 与 1280×900 下滚到底，标题栏 y 坐标保持 20（桌面 76）不变；
 `mobile` 193/193、`aichat` 43/43、`shelf` 20/20、`shelf-tags` 全通过、`vocab-schedule`
 15/15、`logview` 18/18、`llm-prompts` 25/25、`organize-mobile` 12/12、`me-verify` 36/36。
@@ -1092,14 +1102,37 @@ walks the navigation stack」，那是**假设**，不是事实。
 - **原生不再自己判断**：`onBackPressed` 调
   `webView.evaluateJavascript("window.__wailsBack()")`，页面返回 `true` 表示它已经退了一层，
   `false` 才交给「再按一次退出」。`canGoBack()` 完全不用。
-- **页面侧的 `__wailsBack`**（`backNav.ts` 里随 `installBackGuard` 注册）：`history.state.idx > 0`
-  就 `history.back()` 并返回 true（react-router 的 idx = 它压在根之上的条目数，正是「后面还有页」）；
-  取不到 idx 时退回 `history.length > 1`。**它不自己关浮层**：`history.back()` 会弹掉 sentinel，
-  现有的 popstate guard 把那次 pop 变成「关最上层浮层」并对 router 隐身——两条路径会漂移。
+- **页面侧的 `__wailsBack`**（`backNav.ts` 里随 `installBackGuard` 注册）：**先看 sentinel**——它
+  压在主条目之上就 `history.back()` 并返回 true（这一 pop 会被 guard 变成「关最上层浮层」）；
+  没有 sentinel 才轮到 `history.state.idx > 0`（react-router 的 idx = 它压在根之上的条目数，正是
+  「后面还有页」）；取不到 idx 时退回 `history.length > 1`。**它不自己关浮层**：`history.back()` 会
+  弹掉 sentinel，现有的 popstate guard 把那次 pop 变成「关最上层浮层」并对 router 隐身——两条路径会
+  漂移。
+  > 哨兵这一条是 2026-11-04 补的，原版只查 `idx`。书架是**根页**（`idx = 0`），所以书架上一旦有
+  > 弹层或选中态，`idx > 0` 恒假 → 原生直接弹「再按一次退出」，浮层根本没机会关。用户报的是
+  > 「多选书籍时手势取消，退出的是 app 而不是多选」。**多选也因此注册成一层**
+  > （`Library.tsx` 的 `useBackClose(!!selection, …)`）：它是屏幕状态不是弹层，但返回手势必须先退它。
+  > 否定方案：在 Java 里把 `history.length` 也算进 canGoBack——`history.back()` 不会缩短
+  > length，这个数字一旦长大就再也不回落，等于「永远能返回」，第二次按压退不掉 app。
 - **层级本身挪进 URL**：`/opds` 的浏览位置写成 `?src=<源URL>&at=<目录URL>&q=<搜索词>`，每进一层就是
   一条真实历史条目。原来用 React state 的 `stack` 数组，系统返回根本不认（它只会 pop 路由），
   这才是「一次手势直接回首页」的直接原因。翻页用 `replace`（同级），搜索 push（可返回原处），
   「换源」`nav(-depth)` 一次回到源列表。
+  > **没有历史 ≠ 没有上级（2026-11-04）。** 用户报「二三级页面（LLM 配置、设置）边缘手势不回去，
+  > 直接提示退出」。`__wailsBack` 只看 `idx`：文档被**整页加载**在 `/llm` 上时（ROM 回收应用后
+  > 恢复会话、深链、`Page.navigate`），router 以 `idx = 0` 启动——层级是真的，栈是空的——于是它回答
+  > `false`，交回原生弹「再按一次退出」。同一个页面上 `SubHeader` 的返回按钮却会走 `backTo`，
+  > 手势和按钮各说各话。
+  > 现在：`idx` 说没东西可 pop 时，页面**自己登记**的上级优先（`setUpTarget`，`SubHeader` 直接把
+  > 它那个 `backTo` 登记进去，两处不会漂）；没登记的页回退到书架；**只有四个 tab 根**（`/`、
+  > `/vocab`、`/ai`、`/me`）仍然交给原生退出——那里按返回就是要离开。导航由 App 提供
+  > （`window.__wailsGoUp`，`replace` 进上一级，不在深链接上再压一条）。
+  > 顺带把 `设置` / `诊断日志` 的 `backTo` 改成真实父级（`/me`、`/settings`）：冷启动时那就是
+  > 返回按钮的去处，原来写的都是 `/`。
+  > 证据：新门禁 `back-up.cjs` 12 项（`/llm` 深文档 → 设置、`/opds` → 书架、tab 根仍交回原生、
+  > 普通栈仍只退一级），两处变异（去掉上级回退、去掉登记）分别红 5 项与 3 项；真机装新包后
+  > `Page.navigate` 到 `/llm`（`idx 0`）→ **真实边缘手势** `input swipe 2 …` → `/settings`，
+  > 深链 `/settings` → `/me`；书架手势仍停在原地（退出提示），`我的 → 设置` 栈内仍只退一级。
 
 **顺带修掉的一个更糟的问题。** 原来每个目录行都有「导入」，后端 `resolveByNav` 会跟进目录挑
 **第一条带 EPUB 的**。对着「最受欢迎」点导入，等于让程序替你随机挑一本书。现在：
@@ -1826,3 +1859,1463 @@ state 驱动拖动 = 每个 touchmove 一次整棵阅读器树渲染，这条红
 - e2e 原来的盲点值得记下来：T9 用 `page.reload()` 模拟重启来验"切走会掉"，而 reload 顺手把 mock
   里的 `unlocked` 也清了，**正好绕过这条 bug**。现在多一段同会话内的"切走 → 切回 → 要密码"，
   `shelves.cjs` 53/53。
+
+## ADR-41 未命中的路由要回一份 index.html，而不是"没有字节"
+
+**问题。** 安卓上偶发整页白屏，报 `net::ERR_CONNECTION_REFUSED`。任何**整页导航**到深链接
+（WebView 解冻后的第一次点击、空闲后被回收的渲染进程恢复、reload）都会中招，而且因为不产生
+`nav` 日志，看起来像随机故障。
+
+**原因。** 两个宿主都只把 `/` 与 `/index.html` 当外壳，其余路径交给用户 handler。而
+`application.AssetFileServerFS` 对不存在的路径返回「没有字节」，安卓的 `WailsPathHandler` 把它
+映射成 `null`——对 Chromium 来说 `null` 不是 404，是「不归我管，去问网络」。`https://wails.localhost`
+是 loopback:443，没人监听，于是整页被拒。桌面上同一个缺口被 WebView2 的 404 页面盖住了，所以只
+在安卓暴露。
+
+**决定。** `internal/webassets.Handler` 自己做回退：文件存在就给文件，不存在就把 `index.html`
+的内容吐出来（SPA 的深链接因此落到 React Router）。**不要换回 `application.AssetFileServerFS`**，
+它没有"未知路径 → index.html"这个概念。Java 侧还要把**主框架**的 MIME 强制成 `text/html`：类型是
+按扩展名猜的，无扩展名的路由会被当成 `application/octet-stream` 下载而不是渲染。两半缺一不可。
+
+**否决。** ① 前端改 hash 路由（`#/books/…`）：所有深链接、返回键语义、分享入口的 URL 形状都要跟着
+改，只为绕开宿主的一个行为；② 给宿主 handler 打补丁：第三方代码，升级即丢。
+
+**证据。** 真机（arm64）冷启动、后台 10 分钟被回收后恢复、`adb shell am start` 深链接三种入口各
+跑一遍，控制台无 `ERR_CONNECTION_REFUSED`、`files/trace.log` 无 `db.Open` 失败；桌面三平台回归无变化。
+
+**补充。** 回退之后整页导航是安全的，但**会换文档**：React 状态丢、CDP target 失效要重 attach。
+而 `pushState + popstate` 反复打同一个深链接仍可能把 React 根挂成空 `#root`（全白、无报错）——
+那是另一件事，别和这条混。
+
+## ADR-42 OPDS 只是「目录客户端」，不是书源引擎
+
+**问题。** 在线书库要能加任意 OPDS 地址。最容易滑过去的方向是把它做成"书源"：抓网页正文、
+内置站点规则、把搜索结果页解析成一本书。
+
+**决定（边界）。**
+
+- 只读两样东西：catalog XML（Atom/OPDS）与 `application/epub+zip`。**不做网页正文抓取、不解析
+  盗版站、不内置书源规则引擎**。一个地址给出的如果不是 OPDS 目录，就不是我们能读的东西。
+- `opds.PickEpub` 是"从一条 entry 里挑下载链接"的唯一实现，别在 TypeScript 里再写一份。前端
+  的 `activate` 只决定"点了这一行之后干什么"（ADR-26），不解析 XML。
+- 后端只收 acquisition 链接（`OpdsImport(url)`），没有任何"把一个目录解析成一本书"的入口。
+
+**出站请求的三条通用条件**（现存三个出站者：`internal/webdav`、`internal/opds`、
+`internal/dict/online.go`）：(a) 由用户的显式动作触发，不在打开页面时偷偷发；(b) 有超时，失败
+不阻塞 UI；(c) 结果落到本地（`dictcache` 那张表），同一个词不重复问。生词本的「联网补全」是现成
+模板——`FillVocabGlosses` 的墓碑逻辑（查过了没有 → 记一笔空结果）也别漏，否则按钮会永远提示还有
+N 个词没解决。
+
+**否决。** ① 通用"书源规则"（选择器 + 分页 + 正文抽取）：那是另一个产品线，维护面会从"解析 EPUB"
+扩成"跟着每个站点的 HTML 改"；② 用 WebView 抓正文绕过解析：等于把 DOM 当数据源，站点一次改版
+就全线失效，版权边界也不清楚。
+
+**证据。** `opds.cjs` / `opds-rows.cjs` / `opds-back.cjs` 三套离线脚本只 mock
+`application/atom+xml` 与 `application/epub+zip`，没有一条需要网页 HTML。
+
+## ADR-43 手机端一次点按只做一件事：翻页交给横向 swipe，点按永不翻页
+
+> **修订（ADR-48）。** 默认值不变——没表态的读者仍然拿到"点按永不翻页"。但 Aa 面板与
+> Me→设置里多了一个开关，打开后左右各 18% 的页边带成为翻页面，且它排在查词**之前**。
+> 下面第 4 条（"其余一切 → 开合工具条"）因此是"开关关着时"的清单。
+
+**问题。** 手机上"点一下页面"应该发生什么？这个位置被改过三次，每次都用另一套几何去猜用户的
+意图（左三分之一翻前页、右三分之一翻后页；后来是顶部/底部正文边距带开合工具条、左右边翻页），
+最后都回到同一个现象：**稍微歪一点的点击就翻页，而用户想开菜单**。
+
+**决定。** `Reader.tsx` 的 `routeTap()` 是触摸端唯一的点击路由器，顺序即优先级：
+
+1. 词卡开着 → 点卡片外面只关卡片，点里面归卡片（它的按钮要真 click）；
+2. 落在 `mark.hl` 且带 `annId` → 开那条划线的弹层；
+3. 落在词上（`scheduleWordLookup`）→ 查词；
+4. 其余一切 → 开合工具条。
+
+**方向音（swipe）是翻页的唯一入口**，点与按住都不是。`onEnd()` 在 `!horizontal` 时只走第 1–4 条，
+横向位移只在越过 `MIN_TRAVEL × 灵敏度` 且压过纵向 `MIN_RATIO` 之后才成为翻页。桌面不受这条
+约束（`onStageClick` 保留"纸的空白边 = 翻页面"，`turnZoneAt()` 的 14px/26px 带只服务鼠标拖动和
+桌面点击，触摸路径根本不调用它）。
+
+**长按有两种结局，都不是翻页。** 450ms 到点先做命中测试：命中词 → 选中那个词并振动，工具栏接管；
+**没命中（空白、图片、章尾）→ 仍然算一次点按**，走 `routeTap`。这是这条 ADR 里最容易写错的一处：
+"长按没选中"不是"什么都不做"，否则按住屏幕想开菜单的人会得到一片死寂，而那块地方恰恰是他以为
+能点的。判据因此要两个变量：`lpArmed`（计时器到点了）与 `lpFired`（真的选中了词），**只有
+`lpFired` 能吞掉这次点按**。
+
+**为什么不再按位置分区。** 分区需要一条几何真话来支撑，而手机上那条真话只有 22px 宽（正文边距），
+边带再宽就会吃掉第一行字，再窄就等于没有。一个"能不能点中"取决于 14px 的交互面，比"点哪儿都能
+开菜单"更难解释、更难测，也解释了为什么这条规则改三次都对不上。工具条是低风险动作（再点一下就
+收），分词是高风险动作（点错就查了个别的词）——低风险动作配大面积、高风险动作配精确命中，这
+比"三分法"更接近用户的心智。
+
+**否决。** ①**左右边 = 翻页**：就是那个"歪一点就翻页"的来源，且它与"点首字查词"抢同一块像素；
+②**顶部/底部正文边距带 = 开合工具条**：边带必须等于 `marginPx` 才能命中，而工具条又要从同一条
+边滑出来，两个意图共用一条 22px 的带子，手势与点击互相误判；③**三分法**（左/中/右）：中间带
+已经够窄，翻页和开菜单仍然会串；④**长按空白什么都不做**：见上，用户读到章尾按一下屏幕会以为卡死。
+
+**手感约定（改之前先读）。** 手势监听由 `readerRef` 上的原生非 passive 监听实现，`touchmove`
+必须能 `preventDefault`（`.reader-paged .reader-stage { touch-action: pan-y }`），不要换成 React
+的 `onTouchMove`（passive）。更要紧的一条是**手势 handler 的取舍不许依赖 effect 的 re-run**：
+翻页位置、页数、章节邻居这类"会变的事实"一律经 ref 读（`turnGeomRef` / `next` 走同一路数），
+effect 的依赖里只该出现 `mode`。曾经这里是 `[mode, pageIndex, pageCount, pagesPerView, prev,
+next]`，于是一张图片加载完 → `setPageCount` → effect 重挂 → cleanup 把页面钉回原位、闭包里的
+`active` 作废，正在滑的那一页"弹回去且这次手势完全没反应"。
+
+**两个模式共用这一个路由器。** 滚动模式原来自带一份挂在 `click` 上的点击处理，它是同一张清单的
+手抄本，少了一条：关掉词卡的那次点按应当花在卡片上。缺了它，在段落上关卡片会顺手把手指底下的
+词再查一遍，新卡片出现在旧卡片的位置——只有滚动模式会这样，因为分页模式里 `routeTap` 从状态里
+还看得见卡片。现在 scroll 的监听只把坐标交出去，差异只剩一条写在路由器内部：滚动模式只有中间
+1/3 开合工具条（滑动时点按常是尾巴，全屏弹菜单读起来像 bug），分页模式任意点都开。别把这条
+差异再抄成第二份处理。
+
+**证据。** `mobile.cjs`（tap / swipe / 长按选区 / 下拉标签）+ `tap-hold.cjs`（本次新增：空白处
+长按松手开工具条、图片异步加载不打断手势、收起键盘后仍按新视口重排）+ `scroll-tap.cjs`
+（滚动模式：中间点开合、左 1/3 不开、点词查词、关卡片那一下不再查词）。
+
+---
+
+## ADR-44 安全区先交给宿主：`viewport-fit=cover` 要等真机条件成熟再开
+
+**问题。** `styles.css` 里有 20 处 `env(safe-area-inset-*)`（2 处 top、18 处 bottom），底部工具行、
+弹层、吸底 dock 都按"让开手势条"写过。但 `web/index.html` 的 viewport 只有
+`width=device-width, initial-scale=1.0`，没有 `viewport-fit=cover`——按 CSS 规范，没声明 cover
+时这些 env 恒为 0，20 处全部等价于 `calc(x + 0)`。
+
+**实测（2026-11-01，JEF-AN00 / Android 12，360 CSS px、dpr 3）。**
+
+| 量 | 值 |
+| --- | --- |
+| `window.innerHeight` | 758 |
+| `screen.height` | 800 |
+| 状态栏（`dumpsys window`） | 127 物理 px ÷ 3 ≈ 42 CSS px |
+| `env(safe-area-inset-*)` 四项 | 全为 `0px`（注入探针读 `getComputedStyle`） |
+| 宿主主题 | `Theme.MaterialComponents.NoActionBar` + `statusBarColor` / `navigationBarColor` |
+
+758 = 800 − 42：WebView 的窗口本来就被系统顶到了状态栏下面，窗口内没有"更靠外"的空间。所以
+cover 在这台机器上即使生效也读不到值——**它不是没写，而是写到没条件**。
+
+**为什么 targetSdk 35 也不改结论。** `targetSdk 35` 确实会让应用在 **Android 15+** 被强制
+edge-to-edge（此时 `statusBarColor` 变 no-op），那时 inset 才会变成真数。而这台设备是
+Android 12，永远到不了那个分支。
+
+**模拟 edge-to-edge 之后看到的东西**（把 2 处 top 换成 42px、18 处 bottom 换成 24px 重新构建，
+再用 `probe-edges.cjs` 列出落进 inset 带的可见文字与控件）：
+
+| 界面 | 落进 42px 状态栏带的元素 |
+| --- | --- |
+| 书架 | `书架 1 本` 药丸（top 21）、搜索/排序/添加（top 20） |
+| 我的 | `H1 我的`（top 20）、`本地 · 离线可用`（top 27） |
+| 生词本 | `H1 生词本`（top 23）、搜索 / 查词历史（top 20） |
+| AI | `H1 AI 对话`（top 23）、新对话（top 23） |
+| 阅读器（scroll） | `.reader-head` / `.reader-toolbar`（**top 0**，没有 inset-top） |
+| 阅读器（paged） | 正文 `h1` / `p`（top 22）；`.m-top` 已正确让位（padTop 50） |
+
+也就是说全 app 的顶部一直依赖"系统已经让开"，**只有 `.m-top` 与 `.sub-head` 两处自己做了这件事**。
+
+**决定：现在不加 `viewport-fit=cover`。** 三条理由：
+
+1. **不改不会坏。** Android 15+ 上 WebView 处于 `viewport-fit=contain`（默认）时会自己把内容
+   缩进安全区，代价只是上下各一条应用底色带，内容不会被遮挡。加了 cover 才需要 CSS 全面接管。
+2. **加了就得一次性接管全部，漏一处就出事。** 上表 6 个界面都得重排；而阅读器底色 `--rd-bg`
+   与应用底色 `--bg` 是两套，若图省事在 `.app` 上加 padding，padding 区露出的是 `body` 的底色
+   ——暗色/纸色阅读主题下就是一条肉眼可见的色带。
+3. **没有能验证它的设备。** 现有真机 inset 恒 0，改完只能靠推理判定"应该对了"。推错的后果
+   （全 app 顶部被状态栏压住）比现状（上下各一条背景带）更糟。
+
+**将来要开 cover 时的前置条件**（缺一条就先别开）：
+
+- 一台 Android 15+ 真机，或 iOS 真机（iOS 上 cover 是立刻见效的，见 `docs/platforms.md`）；
+- 顶部让位收敛到一处（`.app` 或各页面共同的 shell），并移除 `.m-top` / `.sub-head` 自己的
+  inset-top，避免双重让位；底部 18 处是叠加关系，要逐个确认不会出现双份留白；
+- 阅读器的底色要跟着铺到 padding 区，不能露出 `--bg`；
+- 验收用 `D:\tmp\epub-verify\shot-inset.cjs`（四个贴边界面截图）与 `probe-edges.cjs`
+  （程序化列出仍落进 inset 带的元素），再加 `mobile.cjs` 全量。
+
+**顺带修掉的一处过期假设。** `mobile.cjs` 里"长标题保持单行"那条断言用的是 `barH < 70`，
+即把安全区让位的高度也算进了工具栏。模拟 inset 后它报红，而 `sameRow` / `fits` 都是 `true`
+——布局是对的，是断言把 `padding-top` 误当成"换行撑高了"。改为 `barH - paddingTop < 70`：
+它问的是这一行本身的高度，与宿主是否 edge-to-edge 无关。
+
+## ADR-45 翻页手势搬进 `usePageTurns.ts`：hook 只管手指，Reader 只管这本书
+
+**问题。** `Reader.tsx` 到 2026-11 已经是 6300 行、一个组件，里面同时住着两件不相干的事：**这本书
+是什么**（章节、分页测量、进度、听书、浮层），和**一根手指现在在做什么**（长按计时、拖拽跟随、
+松手判定、从页面上沿拉出来的书签带、被抓住的滑页）。后者是一台约 600 行的状态机，夹在前者中间。
+ADR-43 之后它连续出了三个 P0（`TAP_MS` 吃掉 `onEnd`、effect 依赖里混进 `pageCount`、
+`keyboardSkip` 跨注册残留），每一次都要先把上下两百行读一遍才敢说改对了；而 `tap-hold`、
+`pageturn-drag`、`turn-sensitivity` 这些门禁只能驱动整页来验，没有更小的入口。
+
+**决定。** 手势搬进 `web/src/usePageTurns.ts`，边界只有一条：
+
+- **hook 里是手势**：touchstart/move/end/cancel、`lpArmed`/`lpFired` 两段式长按、拖拽与越界阻尼
+  （0.12）、松手判定（`turnThresholds`）、`placeDrag`/`placeBand`/`placePeek`、被新触摸抓住的
+  滑页、`finishDragTurn` 的落点。
+- **Reader 里是意义**：`routeTap` 的优先级、`openChapter`（哪一章算下一章）、`selectWord`
+  （选中交给划线与工具栏）、`pauseFollow`（听书让位）、`slideTurn`/`startTurn`（两种出场动画）。
+
+hook 只认坐标、几何和回调；凡是需要知道"这本书"的判断，一律以 `on…` 交出去。三处跨界用了三种
+桥，因为它们的理由本来就不一样：
+
+1. `dropDragRef` —— 章节接手（`measureAndLayout`）声明在 hook 之上，只能借一个函数；
+2. `onSettleEnd` —— 渲染层挂在 `.reader-drag` 上的 `transitionend` 是 DOM 事件，不是手势；
+3. `turnDrag` / `turnGeomRef` / `pageIndex` 留在 Reader —— 它们是**几何**。`usePageTurns` 移动
+   一页，不负责把一页排出来。
+
+手势 effect 的依赖仍然只有 `[mode, chapterKey]`，其他一切走 `cb.current`（`args` 的镜像），
+与 ADR-43 里 `nextRef` / `turnRef` 同一个理由：注册一次，读最新。
+
+**被否决的。**
+
+- *整块搬走（连 `openChapter`、`setPageIndex`、`setLookupCard` 一起）*：hook 会变成 Reader 的
+  副本，同一本书两处改，边界等于没有。
+- *只抽 `placeDrag` 这类纯函数*：它们没有状态，抽出去收益为零；复杂度在 `dragTurnRef` 和松手
+  判定里。
+- *用 Context*：调用方只有一个，多一层间接只会让"这个值从哪来"更难查。
+
+**已知代价。** 每次渲染多一次 `cb.current = args`（与既有 ref 镜像同构）；调试时要在两个文件之间
+跳。换来的是 `Reader.tsx` 少 600 行，手势能在一个文件里从头读到尾。
+
+**顺带修掉的。** 依赖收缩到 `[mode, chapterKey]`（ADR-43）之后，`dragAvailable()` 仍在读闭包里的
+`pageIndex`：注册发生在章首，翻到章末再拖，它还以为自己在第一页，"这一拖是翻页还是换章"整个判反。
+`pageturn-chapter` 那 9 条红（peek 不跟随拖拽、拖不动章节、落点不对、拖回时停在第 10 页）全部由它
+而来——而这条门禁在 ADR-43 之后一直没再跑过。改成 `pageIndexRef`，29/29。红线 11 里"手势 handler
+读 ref"这句话本来就是对的，只是代码有一处没做到。
+
+**验收。** `pageturn-chapter` 29/29、`pageturn-drag` 31/31、`turn-sensitivity` 28/28、
+`tap-hold` 6/6、`scroll-tap` 7/7、`progress-hide` 4/4、`mobile` 193/193、`verify` 19/19、
+`annotate-note` 21/21；`tsc` 与 `prettier --check` 干净。
+
+## ADR-46 Reader 只留它认识的那本书：目录、文本偏移、浮层定位各自成文件
+
+**问题。** ADR-45 之后 `Reader.tsx` 还有 5719 行。真正属于"这本书"的只有组件体（5012 行）；
+模块级那 707 行是三类**与这本书无关**的代码被顺手放在这里：目录面板的五个组件、把字符偏移和
+DOM 矩形互相换算的五个纯函数、贴着锚点定位浮层的 hook。它们不认识章节、分页或进度，放在 Reader
+里唯一的原因是"最早写在这儿"。
+
+行数不是问题本身。问题是一段不认识的代码和一本书挤在同一屏里：改 `fragmentAt` 的判据是
+`getClientRects` 的语义，读它却要越过两千行阅读逻辑；`TocList` 的 props 里没有一个来自 Reader 的
+状态，它只是在 Reader 的文件里。
+
+**决定。** 只搬"输入输出自洽"的三块，其余一行动。
+
+| 新文件 | 内容 | 为什么它自洽 |
+| --- | --- | --- |
+| `web/src/components/Toc.tsx` | `TocTree`/`TocNode`/`TocSeg`/`TocLocate`/`TocList` | 入口是 entries + resolver + 选中集，出口是两个回调。不读 Reader 的任何状态 |
+| `web/src/tocNav.ts` | `TocView`/`readTocView`/`docKey`/`hrefsInDoc`/`countTocEntries`/`anchorIdOf`/`anchorElement`/`findTocPath` | 全是 href 与条目树之间的纯转换，加一条 localStorage 偏好 |
+| `web/src/textOffset.ts` | `Highlight`/`snapRect`/`selectionEndRects`/`fragmentAt`/`wordRangeAt`/`applyHighlights` | 文本进、偏移或矩形出，没有一个函数碰 React |
+| `web/src/useAnchoredOverlay.ts` | `useAnchoredOverlay`/`overlayStyle` | 入参是锚点 + 尺寸 + 一个 revision，出参是 ref 和坐标 |
+
+`readViewport` 跟着 `useAnchoredOverlay` 走不了（它还要给分页测量用），于是并进 `device.ts`——
+那里本来就是"多处必须一致才算对"的设备能力，`isTouchPrimary` 与 `prefersReducedMotion` 已经在那儿
+讲同一个道理：一个能力抄成两份，迟早有一份会和另一份说法不同。`isEditableFocused` 只被它用，
+不导出。
+
+`tocLayout.ts` 原本自带一份 `docKey`，注释写着 "Mirrors Reader.tsx's docKey"——同一段三行代码抄了
+两遍，靠一句注释维持一致。现在两边都从 `tocNav.ts` 取，注释删了。
+
+顺手删掉 `usePageTurns` 那次的残留：一段断在半句上的注释（"A page turn the finger is holding.
+`follow` is the drag itself — the page"）挂在 `highlightWord` 上面，和它毫无关系。
+
+**被否决的。**
+
+- *把渲染拆成 `<PagedSpread />` / `<ScrollBody />`（1485 行）*：那 1485 行是上面所有状态的投影。
+  抽出去要传 35+ 个 props，扇入一点没少，只是把隐式耦合改写成了显式样板；读代码从此要在两个文件
+  之间跳，而且没有任何一处改动会因此变简单。`usePageTurns` 能成立是因为它输入单一（坐标 + 几何）、
+  输出单一（翻到哪页），渲染没有这种形状。
+- *听书（约 1400 行）*：确实是"另一个东西"，值得搬，但它带 18 个 state/ref、12 个 effect 和一条
+  队列状态机，属于单独立项，不是零风险搬家。见 ADR-45 开头那段教训：依赖一收缩，闭包里读到的
+  就是注册时的旧值。
+- *选词 / 查词 / 批注（约 790 行）*：边界不如听书干净——`routeTap` 要在里面查 `.hl` 高亮，而高亮
+  是写进正文 DOM 的。等它的改动频率配得上风险再动。
+- *新建 `lib/`、`hooks/` 目录*：`src/` 一直是平铺的（`api.ts`、`overlay.ts`、`useLoadMore.ts` 都在
+  根上），多两层目录只为了让文件名好看，不值得。
+
+**已知代价。** 一次改动要在四个文件里看 import；`tocLayout.ts` 现在依赖 `tocNav.ts`（此前是各自
+一份副本，谁都不依赖谁）。换来的是一条能用的判断标准：**打开 `Reader.tsx` 遇到一个不认识这本书的
+函数，它就该在别的文件里。**
+
+**验收。** 零语义变化，所以只验证不新写：`verify` 19/19、`cardplace` 14/14（`overlayStyle` 与
+`useAnchoredOverlay` 的行为）、`dictmiss` 12/12、`annotate-note` 21/21（`textOffset` 的选区与高亮）、
+`mobile` 193/193、`pageturn-chapter` 29/29、`pageturn-drag` 31/31、`turn-sensitivity` 28/28、
+`tap-hold` 6/6、`scroll-tap` 7/7、`progress-hide` 4/4、`shelves` 54/54、`pull-mark` 26/26、
+`organize-mobile` 12/12、`listen-native` 16/16、`sentence-window` 4/4、`hyphen-hit` 10/10；
+`tsc` 与 `prettier --check` 干净。`Reader.tsx` 5719 → 5186 行。
+
+## ADR-47 听书会话搬进 `useListenSession.ts`：615 行，17 个参数，两个回写
+
+**问题。** ADR-46 之后 `Reader.tsx` 还有 5186 行，其中听书占 615：模块级常量与 `ttsLog`（48）、
+18 个 state/ref（46）、会话本体（429）、接线与三个 effect（92）。它们夹在章节加载和翻页手势之间，
+而这三件事的时间尺度完全不同——章节是一秒一次，手势是一帧一次，听书是一句一次。判读一个
+"换章之后 Voice 没跟上"的 bug，要先穿过两百行分页测量；而听书自己的 12 个 effect，没有一个是
+能单独读懂的。
+
+**决定。** 会话搬进 `web/src/useListenSession.ts`（773 行，含注释），设置面板搬进
+`components/ListenSettings.tsx`（87 行）。边界按"谁改变谁"划：
+
+| 归 hook | 留在 Reader |
+| --- | --- |
+| 队列位置、三种引擎、语速/音色/引擎偏好、跟随与暂停跟随、句子标记的几何、通知栏的命令分支、与桥的三条 effect | 章节 HTML、分页几何、`openChapter`、`setPageIndex`、`stopListen` 的按钮、`ListenBar` 与标记层的挂载、now-playing 的标题（那是书的事） |
+
+接口 17 个参数，全部是**当下这一帧的值**（`html`/`mode`/`pageIndex`/`fontSize`/`fontEpoch`/`theme`
+六个数进 effect 依赖，其余是 ref 与回调）。两个方向刻意不对称：
+
+- **Reader → hook**：开、停、跳句、两个跟随开关。手势那边只要一个 `pauseFollow`（`onTurnCommit`）。
+- **hook → Reader**：只有 `openChapter` 与 `setPageIndex`。它**移动**一页，不**排**一页——ADR-45
+  给手势画的同一条线。
+
+另有两个函数成对出现，因为"这一次滚动是谁发的"这件事两边都要问：`noteOwnScroll()`（恢复位置、
+预览落点：告诉会话这是我们自己滚的）与 `recentScrollWasOurs()`（scroll 监听：这次滚动算不算读者
+自己走开）。原来是 Reader 直接读写 `autoScrollAtRef`；现在这个 ref 只在 hook 里，两边各拿一个
+说人话的函数，700ms 这个窗口也只写一遍。
+
+**先写门禁，再动手。** 搬之前没有一条门禁覆盖"跟随"——`listen-native` 测的是通知栏契约，
+`sentence-window` 测的是断句。而这次要动的正是三处没有保护的行为：手动翻页后暂停跟随、标记层的
+几何、跳句带页。于是先写 `listen-follow.cjs`（16 条，在 HEAD 上跑绿），再搬：
+
+1. 会话开始，句子被标出来（1 个盒子）；
+2. 手动 swipe 翻页 → 页码 +1、标记清空、条形进入 `lb-away`；
+3. 读者离开时引擎报第 5 句开始 → 页码**不动**、不画标记；
+4. 点"回到朗读位置" → 计数显示 `5/76`、页码离开读者停的地方、6 个盒子回来；
+5. 回来之后引擎报第 9 句 → 页码跟着走、标记在；
+6. 退出 → 条形消失、不留标记。
+
+引擎用 `window.__epubTts`（`readAloud.ts` 给 Java 桥装的那个缝）驱动，所以每一步都是真 handler
+收到真 `TtsEvent`，不是 UI 捷径。
+
+**被否决的。**
+
+- *只抽纯函数（`spans`、队列推进）*：这些逻辑全是闭包——`pumpListen` 读 `listenRef`、`pushSpan`
+  读 `spansRef`，抽出去只能把状态一起搬，那就等于整块搬。
+- *连 `openChapter` / `setPageIndex` 一起搬*：hook 立刻变成 Reader 的副本，同一本书两处改。
+- *用 Context 传这 17 个参数*：调用方只有一个，多一层间接只会让"这个值从哪来"更难查
+  （ADR-45 已否决过一次）。
+- *把 `ListenBar` 也搬进来*：它已经是独立组件，props 全部直接来自 hook 的返回值，再包一层只是
+  给同一个接口换个名字。
+- *保留设置面板在 Reader 里*：它会 import `LISTEN_RATES`——一个纯 UI 事实，却逼着 hook 把内部
+  常量当 API 导出。抽成组件后档位只在一个地方定义（hook 导出、组件 import），Reader 一个都不碰。
+
+**已知代价。** 调用点 17 行参数要跟着改；`spansRef` 仍暴露给 now-playing（`canNext` 要句子总数，
+而句子总数只在会话里）。调试一个"第 9 句没跳页"的问题现在要看两个文件：Reader 给的分页函数对不对，
+以及 hook 有没有在 `follow` 为假时提前 return。
+
+**验收。** 门禁：`listen-follow` 16/16（新增，搬前搬后各一次）、`listen-native` 16/16、
+`verify` 19/19、`pageturn-chapter` 29/29、`pageturn-drag` 31/31、`turn-sensitivity` 28/28、
+`tap-hold` 6/6、`scroll-tap` 7/7、`progress-hide` 4/4、`mobile` 193/193、`annotate-note` 21/21、
+`cardplace` 14/14、`dictmiss` 12/12、`shelves` 54/54、`pull-mark` 26/26、`organize-mobile` 12/12；
+`tsc` 与 `prettier --check` 干净。`Reader.tsx` 5186 → 4549 行。
+
+**真机（JEF-AN00 / Android 12，系统 TTS 音色"云希"）。** 门禁跑在 Vite 的假引擎上，而这次搬走的
+正是"引擎替我们翻页"这件事，所以还得看一遍真的 WebView + 真的 Android TextToSpeech：
+
+- **换章续读。** 把《三体》第一部拖到末页（93/93）再开听书，队列落在最后一句 769/769；读完自动载入
+  下一章，队列从 1/691 重新起，页码 1/85、条形标题、顶部章节名三处同时变成"【危机纪元1-4年，程心】"。
+  也就是说 `openChapter` 这个回写在真引擎的 `onDone` 里是对的——假引擎最容易漏的就是这条。
+- **后台。** HOME 之后 15 秒，句子 3 → 7，`visibilityState` 已经是 `hidden`。原生 TTS 在页面不可见时
+  照样念，队列靠 `TtsEvent` 推进而不是靠 `setTimeout`，所以没有节流问题。
+- **灭屏。** 电源键灭屏 20 秒，7 → 10；亮屏回前台（`pid` 没变，验的是 resume 不是冷启）12/691，
+  页码 1 → 2——后台期间跨过页边界，回到前台时跟随把页补上了。
+- **手动翻页。** 听书中 swipe 一次：页码 +1、标记 3 → 0、`.lb-meta` 加上 `lb-away`、"回到朗读"；
+  点它回位：`lb-away` 消失、3 个标记回来、页码回到原处。三个数都对得上 `listen-follow` 的断言。
+- **退出。** `.listen-bar` 消失，页面不留标记。
+
+**方法学。** 灭屏测试里两个键容易记错：`keyevent 26` 灭屏、`keyevent 82` 只解解锁，**不给 app 前台**。
+亮屏后必须再 `monkey` 拉起一次，`visibilityState` 才会翻成 `visible`；否则看到的是"回来了但还 hidden"，
+会误判成跟随没恢复。（同一类坑见 `troubleshooting.md`：`am force-stop` 不投递 `visibilitychange`。）
+
+## ADR-48 点两侧翻页：把 ADR-43 的取舍交给读者，默认仍然不做
+
+**问题。** 翻页只有一条入口：横向拖过约 30% 页宽。拖拽的问题不在于好不好学，而在于它要占满一次
+手指的横向行程——躺着单手、拇指贴着屏幕边缘时，这个动作比点一下贵得多。读者要的是"点一下就翻"，
+同时要求**能关掉**，因为误触的成本是"读到一半跳了一页，还得找回刚才那句"。
+
+**这不是推翻 ADR-43，是把它从"产品替你决定"改成"读者自己决定"。** ADR-43 的结论建立在一条几何
+事实上：手机上能点中、又不吃掉正文第一列的区域不存在（正文边距 22px）。这一点没有变。变的是谁
+承担它——开关打开的人已经表态"我愿意用边上的字换点一下就翻"，开关关着的人一个像素都不受影响。
+
+**决定。** `epubmaker.tapTurn`，`'1'` 才开，**缺省即关**。区域是**每一页**宽度的 18%（不是整屏、
+也不是整个 spread）：360px 屏上是 65px，够拇指点中，中间 64% 仍然开合工具条；双页视图里两页各自
+18%，读者瞄的是纸边而不是窗口。只对 `paged` 生效。
+
+**优先级。** 在 `routeTap` 里插在第 2 条（`mark.hl` 弹层）之后、第 3 条（查词）**之前**：
+
+1. 词卡开着 → 只关卡片；
+2. `mark.hl` 带 `annId` → 开批注弹层；
+3. **落在左右边带 → 翻页**（开关打开且分页模式）；
+4. 落在词上 → 查词；
+5. 其余 → 开合工具条。
+
+第 3 条必须压在第 4 条上面。反过来写（先查词、点空白才翻页）等于把区域缩回 22px 的正文边距——
+ADR-43 已经证明那条路"再宽就会吃掉第一行字，再窄就等于没有"。代价写在这里：**边带里的字点按不会
+查词**，长按仍然选中它，而"长按选中"本来就是这个词条的主要入口。
+
+**默认关，是被门禁顶出来的，不是审美。** 第一版默认开，`dictmiss` 立刻红了：它在页面左侧找
+"Bobbi" 点下去，期望出"未收录"卡片，结果翻了一页。这条门禁没有说错话——任何没表态的读者都会在
+点左边第一个词时遇到同一件事。于是 `tapTurnEnabled()` 改成 `=== '1'`，并在 `tap-turn.cjs` 里钉一条
+"没有这个 key 时行为等同关闭，且 Reader 会把默认值写下来（`'0'`）"。
+
+**否决的。**
+
+- *默认开*：见上。ADR-43 的手感是三次返工换来的，隐式改掉就是第四次。
+- *区域按窗口宽算（18% × innerWidth）*：桌面上书居中、两侧留白很宽，按窗口算会把留白也变成翻页面；
+  按 spread 算又会在双页时把每页的可用区缩水一半。按**单页宽度**算，两种视图的目标物理尺寸一致。
+- *区域只在没有字的地方生效*：那是把 ADR-43 的死路又走一遍，读者会得到"有时翻页、有时查词"的
+  不可预测，比两种都差。
+- *scroll 模式也生效*：那里没有"下一页"，`turn()` 会直接换章。滚动模式仍只有中间 1/3 开合工具条。
+- *把桌面的纸边（`turnZoneAt` 的 14/26px）并进这个开关*：桌面点纸边是既有行为，且它的带子窄到
+  不会抢正文；两套几何共用一个开关只会让"关了为什么还能翻"变成一个要解释的问题。
+- *三分法（左/中/右各 1/3）*：ADR-43 已否决过一次；中间带再窄下去，开合工具条会变成需要瞄准的动作。
+
+**验收。** 新门禁 `tap-turn.cjs` 19/19：开启时左右边带翻页、中间仍开工具条、**边带里的字点按翻页
+且不出词卡**、长按同一个字仍选中且不翻页；关闭时左右边带都不翻页而开工具条；没有 key 时等同关闭；
+scroll 模式点右侧既不翻页也不换章。回归全绿：`tap-hold` 6、`scroll-tap` 7、`pageturn-drag` 31、
+`turn-sensitivity` 28、`verify` 19、`pageturn-chapter` 29、`listen-follow` 16、`listen-native` 16、
+`progress-hide` 4、`annotate-note` 21、`cardplace` 14、`dictmiss` 12、`shelves` 54、`pull-mark` 26、
+`organize-mobile` 12、`sentence-window` 4、`hyphen-hit` 10、`mobile` 193；`tsc` 与 `prettier --check` 干净。
+
+**真机（JEF-AN00 / Android 12，宽 360 CSS px）。** 门禁跑在 Edge 的触摸模拟上，而这条改动抢的是
+`routeTap` 里的顺序——顺序错一格，门禁仍可能因为点击落在空白而绿。所以从 Aa 面板走一遍真界面：
+
+- 开关在 Aa 面板第一屏（"翻页"与"翻页灵敏度"之间），初始 `aria-checked=false`；打开后
+  `localStorage.epubmaker.tapTurn` 立刻是 `'1'`，reload 后仍然有效。
+- 关着时点右边缘：第 78 页 → 78 页，工具条开合（ADR-43 的老行为）。
+- 打开后点右边缘：78 → 79，**工具条不动**；点左边缘：79 → 78。
+- 点页脚空白：页码不动，工具条打开——中间带 64% 没有被吃掉。
+- 单页 360 px 时边带实测 65 px，与 18% 对得上。
+
+**方法学。** "翻页不弹工具条"只有在工具条**关着**时才读得出来。第一轮我在它开着的时候点的边缘，
+读数无法区分"这次点开的"还是"本来开着的"；收尾那次点 `top + 60` 又正好落在顶部条里的"上一章"上，
+把书翻到了第 1 章。两件事都说明：这套界面的边条会盖住自己脚下的区域，验边界前先确认条是收起的。
+
+## ADR-49 目录默认折叠：书的层级不该在打开抽屉的第一秒全铺开
+
+**问题。** 目录树的所有组节点都以"展开"为初始状态（`tocCollapsed` 是空集）。对一本平铺的书没有
+区别，对《三体》这种有 部 / 章 / 节 三层的书就是一面墙：打开抽屉先看到 3 部、30 章、80 节全在
+一列里，读者要找的那一行被挤到几百行之外。层级是书的组织方式，不是读者的阅读顺序——他每次只需要
+往下走一条路。
+
+**决定。** 书的 outline 落地时，**每个组节点都折叠**（`groupKeys()`），然后立刻打开**通往当前章节
+的那一条路径**（`initialTocFold()`，在 `setToc` 的同一批 state 里算，不是 effect——effect 会先按
+全展开画一帧再折回去，在《三体》上就是读者眼皮底下 200 行的一次跳动）。所以抽屉打开时看到的是：
+顶层各部，加上当前所在那一支的下一层。
+
+**为什么不是"全折叠，连自己在哪也不显示"。** 一个不显示当前位置的目录不是目录，是索引；读者要做
+的第一件事是找回自己在哪，而"定位到当前章节"要他自己先想到有这个按钮。折叠的目的是"别把 200 行
+一次摊开"，不是"什么都别显示"——一条路径只有 3～5 行，仍然是折叠视图。
+
+**手工折叠与自动展开的边界。** 手折的组只在**一件事**发生时重新打开：读者走进了它里面的某一章
+（`activeDoc` 变化）。那一刻他自己要求进去，藏着路径是打自己脸。除此之外不碰他的选择，包括同章
+内翻页。"定位到当前章节"仍然是那条逃生通道——它把整条路径的折叠键删掉再滚到当前位置，所以哪怕
+读者把路径折了，也能一键回到自己所在的那一行。
+
+**点击范围。** 折叠按钮原本是 22px（等于 chevron 的宽度），行高 34px 靠 `align-items: stretch`
+撑满。22×34 是一个"要瞄准"的目标，而点偏一点点的代价不是没反应，是**打开了另一个章节**。列宽现在
+30px（桌面）/ 40px（`touch-primary`，手机上），代价是标签少 8～18px 的文字宽度；再宽下去，300px
+的抽屉里长章节名会开始换行。**没有做垂直方向的外扩**：`::after` 撑出去的命中区会盖到上下相邻行，
+那里是另一个章节，比原来更糟。
+
+**否决的。**
+
+- *默认全展开（原行为）*：问题本身。
+- *默认折叠且不显示当前路径*：见上，目录要能回答"我在哪"。
+- *在 `useEffect` 里 seed 折叠状态*：第一帧仍是全展开。`useLayoutEffect` 能压掉这一帧，但它把
+  "书的目录"这件事的初始化藏进渲染阶段，不如在数据落地的同一批 state 里算干净——那里已经有
+  `chapters` 和 `target`，本来就知道读者要去哪一章。
+- *记住每本书的折叠状态（持久化到 localStorage）*：状态属于"这本书的目录"，而目录会因为重新导入
+  而变（行的 path key 是下标编码），旧状态会错折叠到别的组上；收益是"少折一次"，代价是"折错位"。
+- *折叠状态在切换 目录/文件 两个视图时重置*：两个视图共用一棵树，切换不是换书。
+- *给组行整行加大点击区（点标签也折叠）*：带 href 的组行点标签是**打开那一章**，改成折叠会让
+  "第一部"这一章没有入口。这条和 ADR-43 同源：一个位置只能有一个含义。
+
+**验收。** 新门禁 `toc-fold.cjs` 20/20（三层 fixture 部/章/节）：默认只画 4 行、`第一节 小小一`
+**不在 DOM 里**；折叠键 `aria-label` 在 展开/折叠 之间翻转；折叠列 30×34（桌面）/ 40×34（触摸），
+**离右边缘 2～3px 的那一下仍然折叠**；走进折叠组里的章会把它打开；手折整条路径后点"定位"能展开回来；
+点标签仍然打开章节。回归全绿：`tap-hold` 6、`tap-turn` 19、`scroll-tap` 7、`dictmiss` 12、
+`pageturn-drag` 31、`turn-sensitivity` 28、`verify` 19、`pageturn-chapter` 29、`listen-follow` 16、
+`listen-native` 16、`progress-hide` 4、`annotate-note` 21、`cardplace` 14、`sentence-window` 4、
+`hyphen-hit` 10、`shelves` 54、`pull-mark` 26、`organize-mobile` 12、`mobile` 193；`tsc` 与
+`prettier --check` 干净。
+
+**一条已知的副作用。** `mobile.cjs` 的 T19 断言"嵌套目录保留树、3 行 1 个折叠键"，它之所以仍然绿，
+是因为那条 fixture 里当前章**就是**那个组节点本身（`Part One` 的 href 等于 `chapters[0].href`），
+路径长度为 1、开的就是它。如果哪天有人把这条 fixture 的当前章换成子节点，读到的是 2 行——那不是
+回归，是这次改动在起作用。
+
+**真机（JEF-AN00 / Android 12，已装新包）。** 《三体》这本合订本正好暴露了折叠的好处：它的 nav
+第一层是**三本书**（三 体 / 三体Ⅱ 黑暗森林 / 三体Ⅲ 死神永生），第二层是各部，第三层是节——
+98 节全展开时那三本书的名字根本不在第一屏。现在打开抽屉是 **19 行**，只有 `三体Ⅲ 死神永生`
+（当前所在那本）和 `第一部`（通往当前节的那条路）是开的，其余 6 部加另外两本全是合上的。
+
+- 折叠列在真机上 **40×34**（`touch-primary` 生效），标题起点 40/56/72，即每层 16px 缩进。
+- 在 `三体Ⅱ 黑暗森林` 折叠键**右边缘内 3px**（x=37，改之前这里是标签的地盘）点一下：19 行 → 24 行，
+  该组打开，`序章 / 上部 面壁者 / 中部 咒语 / 下部 黑暗森林 / 附录·书评` 五个子组**各自仍是合上的**；
+  同一点再点一次回到 19 行。页码全程 `53/93` 不动——折叠不是导航。
+- 抽屉在 19 行时仍可滚动；没有标题被裁掉或换行。
+
+## ADR-50 多组接口配置：换模型是一次点按，不是重填一张表
+
+**问题。** `ai.json` 里只放得下一组接口。读者有两家服务商是常态——通勤路上用本机 Ollama，书桌前用
+在线 API；或者查词用便宜快的、章节导读换准的。今天每次换都要重填地址、模型、密钥，而密钥在页面上
+**根本不显示**，等于还要去别处翻出来重新粘贴一遍。这不是"能不能配两家"的问题，是"换的成本高到
+没人会换"。
+
+**决定。** 文件从「一组」变成「一组列表 + 谁生效 + 站位提示词」。页面变成列表：一行为一组，**点行
+即切换**（一次 `AIActivateProfile`，不弹表单、不需要保存），「编辑」进表单，新增 / 改名 / 删除都在
+表单里。
+
+`Load()` 仍然返回**生效那一组**作为 `ai.Config`，所以只问"现在用谁"的调用点——请求路径、对话、
+导读的隐私确认、我的页、设置页那一行——**一行都没改**。这是这次改动能小到可审的原因：多组只活在
+存储层和一个页面里。
+
+**旧文件即读即迁。** 没有 `profiles` 但有顶层 `baseUrl` 的文件读成一组，名字按接口预设或主机推导
+（`https://api.deepseek.com/v1` → "DeepSeek"）。**读不写**：升级后不动文件，降到旧版本也不会丢密钥；
+下一次保存才变成新形状。
+
+**几条顺位规则**，都是"少一次想"的方向：
+
+- 第一组保存后**自动生效**——否则读者填完发现还要再点一下才"用上"。
+- 再加一组**不抢生效**，否则"加一个备选"变成了"换掉正在用的"。
+- 删掉生效那组，角色顺位给剩下的第一组，而不是留一个空位：屏幕上明明有一组能用的却说"未配置"，
+  是纯然的困惑。
+- 密钥**按组**存：编辑 A 时留空不会借到 B 的密钥（`SaveProfile` 只在同 id 内回落）。
+- 旧的 `Save(ai.Config)` 保留原语义——写进**生效那一组**，其他组与提示词不动。`AISaveChatSystem`
+  和一批给测试塞 provider 的 helper 靠它，改语义等于给它们埋雷。
+- 对话的站位提示词**不进组**：它描述的是读者的口吻，不是谁在回答；换个模型把提示词弄丢是个陷阱。
+
+**缓存键加上了模型 —— 这是本次改动的直接后果。** 切换现在只有一次点按远：读者因为答案不好换到更
+强的模型，如果缓存还按 `kind + prompt` 命中，他拿到的还是那条差答案，会以为切换没生效。所以
+`cacheKey()` = kind + model + prompt，并且**把三处手抄的键构造合并成这一个函数**——词卡的缓存读本来
+自己拼字符串，第一次改键就与写入不一致，`TestAIExplainCached` 当场红了。代价写在账上：升级后旧缓存
+条目全部落空（同一问题在两家模型上各付一次），这是"重问一次"的成本；不做的成本是"切换看起来是坏的"。
+
+**测试连接测的是表单里的值**，不是存着的值：`AITestProfile(id, baseUrl, apiKey, model)`，密钥留空时
+按 id 回落到该组已存的那把。粘贴一把新密钥、点测试、再保存——这是这个页面上最常发生的一段动作，
+要求先保存才能测试等于让它分两步走。
+
+**否决的。**
+
+- *一组一个文件（`ai-deepseek.json` …）*：文件名要跟着改名走，删组要删文件，列表顺序无处安放。
+- *按功能分派（查词用 A、导读用 B）*：这大概会是下一步想做的事，但先把"换一组"做对。按功能分派会让
+  "我现在到底会用谁"变成一个要查三张表的问题，而 `Load()` 这个单一答案正是现在的护城河。
+- *切换需要保存按钮*：切换本身就是保存，多一步只会让人怀疑自己切没切。
+- *行上放删除*：删除是偶尔的动作，放在表单底部并两段确认。行上只留一个含义（用这一组、或编辑），
+  这条规矩来自 ADR-43。
+- *行上显示密钥掩码（…9f2a）*：360px 宽的副标题（我们出货的最窄屏，不是 390）放不下
+  `模型 · 主机 · 密钥 …9f2a`，截断成"密钥 …"比不显示更糟。行上只说 `模型 · 无密钥 · 主机`——
+  没有密钥的组才多一句「无密钥」，那是**可操作**的状态，有密钥是默认，不必占位；主机排最后，
+  它是三者里唯一可省的。掩码留在表单里。这个顺序是**真机改出来的**：先写成 `模型 · 主机 · 无密钥`，
+  在 360px 上 Ollama 那行末尾被截成"… · 无…"——被挤掉的正好是唯一要人去补的那一项。
+- *主机带上端口（`localhost:11434`）*：改完顺序在真机上量，整行还差 **3px**（`scrollWidth -
+  clientWidth = 3`），尾巴被压成 `localhost:11…`。门禁在同一份文案上报 0——桌面字体比机器上的系统
+  字体窄，这 3px 是**字体差异**，靠调间距去凑就是靠运气。端口说明的是"这台机器上的哪个实例"，
+  不是"哪一家"；同一台机器开两个实例的人，用名称那一行区分比用端口清楚。所以行上只到主机名，
+  带端口的完整地址留在表单里（「接口地址」那一格），点一次就能看到。
+- *列表里合并"当前"与"正在编辑"*：表单只能作用在一组上，把生效标记塞进去会让"我改的是谁"变模糊。
+
+**验收。** 新门禁 `llm-profiles.cjs` 34/34（视口 360×760，与真机一致）：三组并列出、生效那组带
+圆点与「使用中」、行高 ≥44px（实测 60）、副标题在 360px 不截断；点行切换（一次调用、不开表单、
+有提示）、点生效那行不重复调用；编辑弹窗带着
+该组的值与空白密钥框（标签写「已保存 …9f2a，留空则不修改」）；只改模型的保存**送空密钥**；测试连接
+送表单值 + id + 空密钥并打印结果；新增时预设填地址与模型、名字留空由后端推导、第一组自动生效、新
+组不抢「使用中」；删除要两段确认、删生效组顺位给剩下第一组；空状态有提示与「新增配置」。
+
+`aiconfig_test.go` 新增 9 条（旧文件迁移、读不重写、第一组生效、跳组切回、按组保留密钥、删生效顺位、
+`Save` 只写生效组、空行丢弃、视图带全量列表），`ai_test.go` 新增 `TestProfilesSwitchWhatTheAppCalls`
+与 `TestCacheIsPerModel`。回归全绿：`llm-prompts` 25、`tap-hold` 6、`tap-turn` 19、`scroll-tap` 7、
+`dictmiss` 12、`pageturn-drag` 31、`turn-sensitivity` 28、`verify` 19、`toc-fold` 20、
+`pageturn-chapter` 29、`listen-follow` 16、`listen-native` 16、`progress-hide` 4、`annotate-note` 21、
+`cardplace` 14、`sentence-window` 4、`hyphen-hit` 10、`shelves` 54、`pull-mark` 26、`organize-mobile` 12、
+`mobile` 193；`go test ./...`、`go vet`、`tsc` 与 `prettier --check` 干净。
+
+**一条早已存在的红。** `ai.cjs` 的「no unexpected 404s」是**改动前就红的**：用改动前的构建复跑确认过，
+读者页会回退请求一次 `/wails/runtime.js`（两次）。与本批无关，记在这里免得下次被误判成回归。
+
+## ADR-51 先把"静默丢数据"那几条堵上
+
+**问题。** 一次外部 review 加我的复核挑出一批问题，其中三条的共性是**不报错、只是内容没了**：
+它们不会崩溃、不会弹提示，用户只会在几周后发现书少了正文或者导出打不开。这类缺陷的代价远高于
+一个会崩的 bug——崩了至少知道去哪儿查。
+
+**决定。**
+
+1. **`db.Tx` 同一个时刻只跑一个事务，panic 也回滚。** 池只有一条连接（`SetMaxOpenConns(1)`），而
+   BEGIN/COMMIT 是连接级状态：第二个调用者的 BEGIN 落在第一个事务里，直接 `cannot start a transaction
+   within a transaction`。这不是理论上的并发——导入在执行事务时，AI 回复或书架操作随时可能开始另一
+   个。第二个缺陷更隐蔽：`fn` panic 后没有 ROLLBACK，事务挂在唯一那条连接上，之后**每一次写入都失败**，
+   程序看起来还活着。做法是进程级 `txMu` + `defer` 回滚，并在 BEGIN 失败时先清一次悬挂事务再重试
+   （自愈，代价是一次额外的 `ROLLBACK` 语句，只在异常路径上）。
+   **不改成 `sql.Tx`**：红线 3 要求手写 BEGIN/COMMIT，而且 `sql.Tx` 会让 `db.Open()` 在同一事务里
+   拿到另一条连接，反而破坏"事务里看到自己刚写的行"这个前提。
+
+2. **`BuildEpub` 的 `zip.Writer.Close` 错误必须返回。** 中心目录是 `Close` 写的，`defer zw.Close()`
+   把它丢了——磁盘满时导出的文件是截断的，而界面说"导出成功"。同时 asset 的 `io.Closer` 改为统一
+   在 defer 里关：它们由调用者**已经打开**后交进来，中途失败时后面那些既不读也不关，Windows 上会一直
+   占着书目录。真正的降峰值（惰性打开）属于"导出改落盘"，单独做。
+
+3. **`MergeChapters` 读不到就整体中止。** 原来的判断是 `if part, err := ...; err == nil`，读失败的
+   那份**当空内容跳过**，随后把合并结果写进目标章、再删掉所有源章——一次读失败毁两章。根因其实在
+   `GetChapterSource`：它把 `ReadContentText` 的错误吞成空串，于是"文件不存在"和"这一章真的是空的"
+   无法区分。改成让错误冒出来，三个调用点（编辑器、AI 导读、合并）都是 `return err`，符合各自的语义：
+   打不开就说打不开，比给一个空白编辑器然后在保存时写空更好。
+
+4. **`<a>` 的 href 不再是资源，而是目的地。** `urlAttrRe` 把 `href` 和 `src` 一视同仁，于是跨文档链接
+   被内联成 `data:application/xhtml+xml;base64,…`。两重错：没有东西能显示一个 XHTML data URL；而正文
+   要过 DOMPurify，`DATA_URI_TAGS` 里没有 `a`，属性会被**整个删掉**，于是每一本书的每一个脚注、每一条
+   跨章链接都变成点不动的文字。现在 `href` 从 `urlAttrRe` 移除（`<a>` 之外的 `href` 属于 SVG，仍是资源，
+   必须继续内联），改由 `DocLinksToData` 写成 `data-doc-href="<书内路径>#<锚点>"`，前端自己解析并跳转。
+   **不保留原始 href**：那会让 WebView 真的导航到 `../text/ch2.xhtml`，React 状态全丢——把"点不动"
+   换成"点了跑飞"。外部 URL 保留原值但不跟随，点一下给一句"无法在应用内打开"，因为什么都不做读起来
+   就是坏了。
+
+**踩到的三个坑（都写进了代码注释）。**
+
+- `DocLinksToData` 不能直接拿 `ResolveHref` 的返回值：它经 `NormalizeHref` 会**去掉 fragment**，而
+  `notes.xhtml#fn3` 的终点正是那个 `#fn3`。要先拆再拼。
+- scroll 模式的锚点 effect 原来用 `takeAnchorOffset(current)`。跨章跳转时第一次 pass 的 DOM 还是**上一
+  章**，查不到锚点却已经把 pending jump 消费掉，于是永远不跳。measure 那条路径一直用的是
+  `htmlChapterRef.current`（"DOM 里实际是哪一章"），scroll 这条没有——现在两边一致。
+- 同章跳转时 `safeHtml` 不变，effect 不会重跑，跳转请求躺在 ref 里没人消费。加一个 `anchorNonce`
+  计数器作为依赖。这也是目录里点"本节"（同一文档内的条目）曾经跳不动的原因。
+
+**验收。** 新门禁 `doclink.cjs` 10/10：链接有下划线与 pointer 光标；跨章链接切章并落到 `data-anc` 上
+（`top=281`，即 `scrollTextTo` 的 `clientHeight/3`）；同章链接不换章但会移动；外链给提示且不换章；
+真实触摸 tap（paged、`routeTap` 路径）同样跟随。Go 侧新增 26 条：`tx_test.go` 4 条（panic 不污染连接、
+第二个 Tx 阻塞而非失败、失败回滚并释放、悬挂事务自愈）、`build_test.go` 3 条（中心目录失败必须返回、
+失败时全部 asset 关闭、成功时也关闭）、`merge_test.go` 3 条（正常合并、源章读不到中止、目标章读不到
+中止）、`doclink_test.go` 8 条 + `render_link_test.go` 2 条。
+
+**一条测试基础设施的坑。** `tx_test.go` 一开始只用 `t.Setenv("EPUBMAKER_HOME", …)`，没调
+`config.Load(true)`。`config.Get()` 是进程单例，单独 `-run` 这几个用例时缓存还是初始值，于是测试把
+`a`/`b`/`next` 这些书架**写进了 `~/.epubmaker` 的真实库**。已清理（只留 `default`），并在 helper 里
+强制重读配置 + 结束后恢复环境。**同一份 `db_test.go` 里的迁移测试现在也有这个隐患**，只是它们总与
+其他用例一起跑才没暴露——下次动那里时要一起修。
+
+## ADR-52 规则写在两个地方，就等于没写
+
+**问题。** 三件事，一个毛病：规矩写在了**某个**调用点上，而不是它该在的那一层。
+
+1. **ADR-51 结尾自己留的作业**：`db_test.go` 的三个迁移用例只 `t.Setenv("EPUBMAKER_HOME", …)`。
+   `config.Get()` 是进程单例，**第一次**调用就把路径定死了，后面的 `Setenv` 全是空操作。整套测试
+   一起跑时第一个用例恰好赢，所以一直没暴露；单独 `-run` 某个用例、而它又不是第一个碰
+   `config.Get()` 的人时，它写的是 `~/.epubmaker` 的真实库。上一批在 `tx_test.go` 里修过一次，
+   同一份文件里的迁移用例没跟上——**在 ADR 里写"下次一起修"，就是承认这次没修**。
+2. **书架锁只守在两个出口**：`GetBook` 和 `GetChapterRow`。导出、拆分、改名、换封面、目录（每一条
+   章节标题）、`ListAssets`（每个 href）、`AssetFilePath`（直接给出磁盘路径）、阅读位置、书签、
+   批注——全部裸奔。锁买到的是"这个书架不该被打开"，而上面每一个入口拿到的都是同样的东西。
+3. **导出要路过 WebView**：整本 EPUB 建进 `bytes.Buffer`，base64，交给 JS，由浏览器下载。一本
+   300 页的书同时在内存里有三份（buffer、base64、JS 字符串），而桌面端能做的只有"存到默认下载
+   目录"——读者点"导出"想要的通常是**另存到某处**。
+
+**决定。**
+
+1. **测试隔离收敛到一个 helper。** `internal/db/db_test.go` 新增 `isolateHome(t) string`：
+   `Close()`（丢掉指向旧库的句柄）→ 设 `EPUBMAKER_HOME` → `config.Load(true)` 强制重读 → 注册
+   cleanup 恢复环境并再重读一次。`tx_test.go` 的 `openForTest` 改成调它，两处不再各写一份。
+   配一条 `TestIsolateHomeOverridesACachedConfig`：先 `config.Load(true)` 把缓存烤热（全量跑时那
+   就是真实 home），再断言 `isolateHome` 给的路径在临时目录下、且不等于刚才那个。
+2. **锁下沉到 `GetBookRow`，其余入口一行 `requireUnlocked`。** `GetBookRow` 是"按 id 取书"的共同
+   上游——导出、拆分、改名、换封面、目录、编辑器全都过它，所以守卫放这里，新调用者**继承**而不是
+   需要记得。`GetChapterRow` 管正文。剩下那些直接查 `chapters` / `assets` / `reading_progress` /
+   `bookmarks` / `annotations` 的（`ListChapters`、`ListAssets`、`GetProgress`、`SaveProgress`、
+   `AddBookmark`、`AddAnnotation`、`AssetFilePath` …）各加一行 `requireUnlocked(bookID)`；按自身 id
+   寻址的（书签、批注）用 `requireUnlockedRow(table, id)` 先查出 `book_id` 再判断。
+   **不选**在 SQL 层拼 `shelf_id NOT IN (…)`：chapters/assets 都是 `book_id` 外键，要写成子查询，
+   而拼串的漏点比函数调用更难数。
+3. **枚举式测试是这条规则的执行者。** `TestLockedShelfRefusesEveryExit` 把**每一个**以 book id
+   取数的导出函数列成表（33 条），逐条断言 `ErrShelfLocked`；`TestUnlockingRestoresEveryExit` 断言
+   解锁后全部恢复。新增入口忘了守卫，红的是这张表——这是唯一真正守住了的机制。
+4. **导出直接写目标文件。** `library.ExportBookToFile(bookID, dst)` 把 `ExportBook` 的字节流打进同
+   目录的临时文件，成功后再 rename；`App.ExportBookTo` 用原生保存对话框拿路径，取消返回
+   `{"cancelled": true}`（不是错误）。`Backend.ExportBook`（base64 那条）和前端 `downloadDataUrl`
+   一起删掉，桌面端不再有第二条导出路径。手机保持 `ExportBookFile` + 分享。
+5. **`go.mod` 钉 `toolchain go1.27.0`。**
+
+**三个假绿，都是这次才发现的。**
+
+- **`UpdateBook` 先写库、最后调 `GetBook` 拿返回值。** 守卫放在 `GetBook` 时它照样 `UPDATE` 成功，
+  然后带着 `ErrShelfLocked` 返回——测试看到正确的错误，数据已经改了。所以枚举之外另加
+  `assertShelfUntouched`：书的标题、章节数、资源数、阅读位置、书签数、批注颜色全部逐项核对。
+  **"返回了正确的错误"和"什么都没做"是两件事。**
+- **`len(thumb) < len(cover)/8` 测的是 PNG 编码器，不是缩略图。** 那张基准封面是两色平涂，PNG 在
+  go1.26 下编出 10163 字节、go1.27 下 40510——同一个 3246 字节的缩略图在一台机器上绿、另一台上红。
+  改成绝对预算 64 KiB（一屏二十本约 1.3 MB，正是这次改动的目标），并保留像素上限断言：**字节预算
+  抓"谁把质量调高了"，像素上限抓"谁删掉了 downscale"**，后者不受源图压缩率影响。
+- **`ListTrash` 用了 `GetBookRow`。** 守卫一下沉，回收站列表会把 `ErrShelfLocked` 当致命错误抛出去，
+  整个回收站打不开。改成把拒绝本身当作"跳过这一条"的信号。
+
+**手机上的导出其实不在编辑页。** `Editor` 是 `DesktopOnly`，390px 下点进去只有一句"整理功能只在
+桌面端提供"；手机导出的入口是长按封面弹出的 sheet。所以虽然 `exportBookToHost` 的判断在编辑页永远
+走桌面分支，它仍然是必需的——UI 的可见性和能力的可用性不是一回事，而两者都会变。
+
+**验收。** `export-file.cjs` 8/8（桌面调一次 `ExportBookTo`、不碰 `ExportBookFile`、有提示；取消
+时一条 toast 都不出；手机走长按菜单 → `ExportBookFile` → 分享，且**从不**打开保存对话框）。
+Go 侧新增 24 条：`lock_guard_test.go` 2 条（33 个出口 + 解锁恢复）、`export_test.go` 4 条（真的
+能打开、能覆盖、失败不留半截、锁定书架拒绝导出）、`db_test.go` 1 条隔离守卫、其余为既有用例适配。
+`go test ./...`、`go vet`、`gofmt`、`tsc`、`prettier` 干净；`shelves` 54、`verify` 19、`mobile` 193
+回归全绿。
+
+## ADR-53 导入要有上限，而且上限要在读之前生效
+
+**问题。** `maxUploadSizeMb` 从 web 版带过来，全仓库**只有读取、没有任何使用点**——它是个装饰。
+同时 `epub.ReadEntry` 就是 `io.ReadAll(rc)`：zip 中央目录里写着每条多大，读取器就按那个数给。
+一个 1 MB 的压缩包可以声明（并真的解出）几十 GB，先写满手机磁盘，再把堆撑爆。这不是"导入慢"，
+是"点一下导入就能让应用死掉"。
+
+**决定。**
+
+1. **三条上限**（`epub` 包）：`MaxEntries` 20000、`MaxEntryBytes` 64 MB、`MaxTotalBytes` 1 GiB。
+   正常带几百张扫描图的 EPUB 离这三条都差两个数量级。**它们是变量不是常量**，唯一原因是测试可以
+   把它调小，不必造 GB 级 fixture；运行期没有任何代码写它们。
+2. **先看声明，再解压**（`checkArchiveBounds`，在 `zip.NewReader` 之后、`parseZip` 之前）。答案的
+   代价不能超过被拒绝的攻击本身：一个 10 GB 的声明必须在不读任何数据的情况下被拒。
+3. **`ReadEntry` 有界**：先查声明值，再用 `io.LimitReader` 兜一层。第二层在当前代码里**够不到**
+   （`archive/zip` 的 `checksumReader` 一旦读出比声明多的字节就返回 `ErrFormat`，声明为 0 也一样），
+   所以它是"标准库哪天松了"的保险，不是可测分支——**没有为它写测试**，写了也是假绿。
+4. **`maxUploadSizeMb` 真正接上**，在 `ImportEpub` 里 **`os.Stat` 之后、`os.ReadFile` 之前**。
+   先读 4 GB 再抱怨大小，等于让堆替这个决定付账。0 表示不限制。
+5. **失败的那一半不留垃圾。** `bookID` 一生成就挂 `committed := false` 的 defer：行插成功才置真，
+   否则 `os.RemoveAll(BookDir(bookID))`。以前 DB 事务失败会留下 `books/<id>/`，`ListTrash` 把它
+   显示成"原记录已删除"，而没有任何东西会去收。
+6. **"读不出来的章节"不再是静默降级。** 资源（图片、字体）读失败照旧跳过——一张坏图不值得退整本；
+   但 **spine 里的文档**读失败、写失败、或根本不在包内，整单失败。存下来的书中间空一章，和阅读器
+   的 bug 长得一模一样，用户没法区分。
+
+**否决。** ① 在导入循环里再记一份实际字节总数做总量预算：声明总量已经先查过，而 `archive/zip`
+按声明值封顶（见上），这份账**恒等于**声明值，写出来也永远红不了——就是上一批 `UpdateBook` 那种
+假绿的翻版。② 把 `MaxEntries` 之类做成 `config.json` 的字段：没人需要调，多一个字段就是多一处
+会和代码不同步的真相。③ 解压失败时"跳过这一条，返回 warnings"：需要 UI 改动，而且用户对
+"我的书少了一章"这种警告没有可执行的动作——当场失败更诚实。
+
+**证据。** 新增 `app/internal/epub/limits_test.go` 5 条、`app/internal/library/import_limit_test.go`
+4 条。变异验证：去掉 `checkImportSize` → 文件大小那条红（错误变成"不是有效的 EPUB"，证明检查
+顺序）；去掉归档预算 → 3 条红；去掉缺章检查 → 红（错误变成 nil）；把 `committed` 恒置真 →
+"失败导入留下了目录"红（`before=0 after=1`）。`go test ./...`、`go vet`、`gofmt` 干净。
+
+## ADR-54 门禁进仓库：能重跑的断言才算门禁
+
+**问题。** `AGENTS.md` 里写着"改 `Reader.tsx` 就要跑这几条"，而全部脚本在 `D:/tmp/epub-verify`，
+一个仓库外、只存在于一台机器上的目录。换机器、重装系统、误删，这些断言就没了；对着文档的人只有一个
+选项：相信它。更糟的是文档**点名了并不存在的脚本**（`barfit`、`pageturn-chapter`、
+`tocanchor`、`wdsort`、`share` 等 18 个），照着做只会得到"文件不存在"。
+
+**决定。** 38 个浏览器门禁搬进 `web/e2e/`，路径全部相对化，附一个 runner。
+
+1. **绝对路径只有三处**（fixtures、截图、临时目录），收进 `e2e-paths.cjs`，可用
+   `EPUBMAKER_GATE_*` 覆盖。搬迁时 50 处字面量一次性改写，改完全部 `node --check` 通过、
+   `grep D:/tmp` 为零。
+2. **`npm run test:e2e`**：没起预览就自己起 `vite preview --port 4173`，跑完关掉；逐条汇总
+   pass/fail，任一条红则退出码非零。`playwright-core` 不 vendored（几十 MB，且跟着 Edge 走），
+   仓库里装或 `NODE_PATH` 指过去，缺了就明确报怎么补。
+3. **截图不入库**（`web/e2e/shots`）。断言本身是文本，截图只是出问题时的证据。
+4. **真机门禁留在仓库外**：它要一台插着 USB 的安卓机、`adb forward` 和 CDP 封装，写进 CI 或
+   写进仓库都是假的自动化。步骤在 `docs/troubleshooting.md`，不进 `web/e2e`。
+5. **文档改成"以目录为准"**：`AGENTS.md` 列出跑法、覆盖面和前提，不再逐条背诵文件名——名单由
+   `ls web/e2e` 决定，`run.cjs --list` 也能问。
+
+**否决。** ① 把 `D:/tmp/epub-verify` 整个 55 MB 目录（含 27 MB 截图、`probe-*` / `dbg-*` 一次性
+脚本、日志）打进仓库：真正被文档承诺的是那 38 条，其余的会变成没人敢删的历史垃圾。② 现在就把门禁
+接进 CI：20 k 行脚本每条起一次浏览器，要装 chromium、跑十几分钟，而 CI 的价值先来自
+`go test` / `tsc` / `prettier`——那是另一件事（下一步），两者分开看。③ 把 `playwright-core` 提成
+devDependency 并重建 lock：这台机器上 `npm install` 要走网络，而门禁本身不需要仓库拥有它。
+
+**证据。** `NODE_PATH=… node web/e2e/run.cjs mobile shelf-back opds-page-scroll doclink`：
+193 + 12 + 14 + 10 条全绿，runner 自己起的预览、跑完自己关；`grep -r "D:/tmp" web/e2e` 零命中。
+
+## ADR-55 CI 只跑"不需要眼睛"的那一半
+
+**问题。** 仓库没有 CI。`go test`、`tsc`、prettier、38 条浏览器门禁全靠"我记得跑"。机器在的时候
+这没问题；换机器、别人接手、或者只是某天赶时间，就没有第二道闸。
+
+**决定。** `.github/workflows/ci.yml`，两个 job：go 在 **windows-latest**，web 在 ubuntu。
+
+1. **Go job 用 Windows runner**，不是为了跑 Windows 特有的东西，而是 `go build ./...` 里有 Wails：
+   在 Linux 上要先装 GTK/WebKitGTK 头文件才编得过那个依赖。项目本身也是 Windows-first
+   （`run.ps1`、WebView2、安卓壳），在真正的目标平台上验证比在容器里更像真实。步骤：
+   `go build ./...` → `go vet ./...` → `go test ./...` → `gofmt -l` 必须为空。
+2. **Web job**：`npm ci` → `tsc --noEmit` → `prettier --check web` → **每个门禁 `node --check`**。
+   最后这条是新的：门禁不进 CI（要显示器、要装 Chromium、十几分钟），但**语法坏掉的门禁比没有门禁
+   更糟**——它会在你最需要它的那天才失败，而这只要几秒。
+3. **门禁与真机不进 CI**，理由见 ADR-54。CI 的定位是"便宜的那一半"：能不能编译、类型对不对、
+   格式乱没乱、脚本还能不能解析。
+
+**取舍。** `web/e2e/` 加进 `.prettierignore`：14 k 行一次性重排会把真正的改动淹掉，而本文件上方
+的约定本来就是"只格式化 `web/src`"。`GOTOOLCHAIN=auto` 让 `go.mod` 的 `toolchain go1.27.0` 决定
+runner 拉哪一版 Go，避免 `go` 指令与工具链在版本上半路对不上。
+
+**未验证的部分（如实记）。** 这个 workflow 没有在本机跑过——没有远端，也没有能起 Windows 容器的
+环境。它按 Actions 的语义写（`go-version-file`、`cache-dependency-path`、Windows runner 的默认
+shell 是 PowerShell），其中每条命令都在本机单独跑过并全绿（`go build/vet/test`、`gofmt -l`、
+`tsc --noEmit`、`prettier --check web`、循环 `node --check`）。**第一次 push 才是它真正的第一次
+运行**；如果它红了，先看的是 workflow 而不是代码。
+
+## ADR-56 合并跨目录章节：在真实库上验过，并记下一次差点骗过我的检查
+
+**问题。** `MergeChapters` 现在会把源章节的资源 URL 与站内链接按目录改写（ADR 见上一批提交）。
+单元测试用的是造出来的 xhtml，能覆盖逻辑但不覆盖真实书的写法；而这件事的失败形态是"图片裂了"，
+不是"报错了"，只有真的打开一本书才看得见。
+
+**做法。** 把 `~/.epubmaker` 复制到临时目录（只复制 db 与那一本书的 `content/`），用
+`EPUBMAKER_HOME` 指过去，再跑一次真实合并：77 本书、**6 本跨目录**；选中 `titlepage.xhtml`
+（根目录）← `text/part0008_split_001.html`，源章节引用 `../images/00005.jpeg`。合并后正文里是
+`images/00005.jpeg`，文件在盘上，**0 条断链**。把 `RebaseDocLinks` / `RebaseResourceUrls` 两行
+删掉再跑，正文里留着 `../images/00004.jpeg`——从根目录出发逃出书根，检查变红。
+
+这个一次性检查（`internal/realmergecheck`，`EPUBMAKER_REAL_DATA=1` 才跑）**已删除**：它要求
+一份真实库，留在仓库里只会成为一条永远 skip 的测试。
+
+**差点骗过我的地方（值得记住）。** 第一版检查用 `html.CollectReferences(body, target.Href)` 把
+引用解析成路径再 `os.Stat`，断言全绿——即使改写被删掉也全绿。原因是 `NormalizeHref`（
+`html.go:100`）会**剥掉开头的 `../`**：那是给 zip 内部路径用的，压缩包里本来就逃不出去。于是
+`../images/x.jpeg` 被"解析"成 `images/x.jpeg`，正好命中根目录下真实存在的同名文件。浏览器不这
+么算——它按 `path.Join` 走，`../` 就是真的回到上一层。**判据改成原始属性值 + `path.Join`**，才会
+在缺改写时变红。以后凡是验"合并/移动之后的路径"，都不要借 `ResolveHref` 的眼睛。
+
+
+---
+
+## ADR-57 上下文长度是配置，不是猜测；超时和窗口是两件事
+
+**起因（2026-11-04，真机日志）。** john 在手机上连了 Ollama，看到「上下文超了」。从
+`files/.epubmaker/logs/app.log` 拉出来的原文是：
+
+| 时间 | 事件 | 数据 |
+| --- | --- | --- |
+| 10:44 / 10:46 | 测试连接（同一 Ollama、`gemma3:4b`） | 成功，回复 4 字 |
+| 10:47:12.597 | 发出 `parse`（拆句） | `promptChars: 317` |
+| 10:47:27.641 | 失败 | `ms: 15043`，`context deadline exceeded` |
+
+`context` 是 Go 的 `context.Context`（请求超时控制），**不是** context window。317 个字符离撑爆
+4K 差两个数量级，15043 ms 与当时的 15s 硬限严丝合缝。全日志只有这一条 AI 失败，没有
+`context length exceeded`、没有 400。之前 DeepSeek 的请求是 3.7–3.9 秒，所以 15 秒对云端够用，
+对本地 `gemma3:4b` 冷启动 + 推理不够。
+
+**但「两边设置不一」这个结构性问题是真的**，只是还没轮到它发作：`summarizeBudget = 6000`
+把 6000 字正文整段塞进一条 user message（中文约 12000 tokens）；`AIChatSend` 把整条历史
+原样回放；`DefaultMaxTokens = 4096` 在 4K 窗口里几乎不留余量。ADR-10 的「实现顺序」里写了要测
+「上下文裁剪」，当时只落了导读的 6000 字截断，这一批把欠账补上。
+
+### 决定
+
+1. **每个 profile 一个 `ContextLength`（tokens），通用字段，不只给本地。** 云端 8K 模型一样会超，
+   按"是不是 Ollama"分叉只会把同一个问题写两遍。它是**客户端预算**，用于裁剪导读正文与对话历史、
+   限制回答长度；**从不下发请求**。
+2. **不下发是有依据的，不是偷懒。** 走的是 `/v1/chat/completions`，OpenAI 格式没有上下文字段；
+   Ollama 的兼容层会忽略 `num_ctx`（top-level 与 `options.num_ctx` 都丢）。塞进去等于给读者一个
+   "我填了就会生效"的假暗示。服务端的真实窗口只能在服务端设：`OLLAMA_CONTEXT_LENGTH` 或
+   Modelfile 的 `PARAMETER num_ctx`，设置页的提示把这句话写在输入框下面。
+3. **窗口数学集中在 `internal/ai/budget.go` 一处**：`EstimateTokens`（宁可高估：4 个 ASCII 字符
+   ≈ 1 token，1 个非 ASCII rune ≈ 2 tokens）、`AnswerTokensFor`、`InputBudgetFor`、
+   `TruncateToTokens`、`TranscriptTokens`。所有调用方共用一份估算，不允许各自截字符。
+   - `AnswerTokensFor` = `min(4096, max(512, window/2))`。**默认窗口 8192 下仍是 4096**——不改
+     云端现有行为；4K 本地模型降到 2048。半个窗口给回答听着多，但输入预算相应收紧，两者相加
+     永远不超过窗口（有测试逐窗口断言）。
+   - `InputBudgetFor` 额外留 1/16 的余量：token 估算是启发式，chat template 的开销也算不准，
+     超 1 token 和超 1000 token 一样被拒。
+4. **导读是双上限，不是一个数**：`maxSummarizeChars = 6000` 是 ADR-10 的**成本**上限（128K
+   模型不是多送一整章、多付一笔钱的理由），`summarizeTextBudget` 是**窗口**上限。两个都过一遍。
+   系统提示词、章节标题、user 包装文字都计入预算。
+   > 第一版漏算了章节标题，测试实测 4K 窗口发出 **1795 tokens / 预算 1792** 而变红。只差 3 个
+   > token，但超限就是超限。这是双上限比起"按窗口拍一个字符数"更值得的地方：它会把这种零头
+   > 逼出来。
+5. **对话按窗口裁旧轮次**：`fitTranscript` 钉住开头的 system 与最后一问，中间**成对**丢最旧的
+   user/assistant（丢半对会留下没有问题的回答）。导读续聊时那条 6000 字的首轮会最先被丢掉，
+   正是 4K 模型需要的。裁剪只作用于**发出去的那份**，库里的 transcript 一条不动——那是读者的
+   记录，不是请求的缓存。连 system + 新问都放不下时，明确报错并回滚本次新建的空对话，而不是
+   发一个必然 400 的请求。
+6. **超时按地址分流，错误翻译成人话**：本地 / 内网 / `.local` 120s，云端 15s
+   （`IsLocalBaseURL`，手机连 Ollama 走的是 LAN IP，不是 localhost）。`context deadline exceeded`
+   显示成「AI 请求超时…本地模型首次加载较慢」；400 且正文提到上下文超限的，显示成
+   「请把接口设置里的上下文长度调成服务端的实际值」。其余错误保持原文，401 本来就说明白了该修什么。
+7. **默认值 8192**（预设里最小的窗口），预设只在**确实知道**时带值：Ollama 4096、
+   `moonshot-v1-8k` 8192，其余留空。不猜 `gpt-4o-mini` 之类的窗口数字——会过期，而且猜大了
+   比猜小了危险。留空 = 保守地少发，不是不限量。
+
+### 否决的方案
+
+| 方案 | 为什么不 |
+| --- | --- |
+| 请求体里塞 `num_ctx` / `options.num_ctx` | 兼容层忽略；即使某天生效，也是 App 单方面改服务端，读者填的数和服务端实际值会分叉 |
+| 只给本地 profile 加这个字段 | 用户明确要通用；云端 8K 模型同样会超 |
+| 把旧轮次交给模型做摘要 | 多一次调用、多一份成本、多一个失败点；丢旧轮次已经够用（YAGNI） |
+| 把 6000 字直接换算成"按窗口的字符数" | 中英文 token 密度差一个数量级，按字符算必然有一边错 |
+| 全局超时改 120s | 云端挂了要等两分钟才知道；分流是为了让两类的失败都尽快可见 |
+| 自动探测服务端窗口 | `/api/show` 不是 OpenAI 兼容接口，也不是每家都有；凭 URL 猜本地模型是 4K 属于隐藏魔法，配置字段就是为了把它摆到明面上 |
+
+### 真机上跑过的（2026-11-04，JEF-AN00，Ollama `gemma3:4b` @ `192.168.1.155:11434`）
+
+不是 stub，是家里那台机器上的 Ollama，手机走 LAN IP：
+
+| 动作 | 结果 |
+| --- | --- |
+| 测试连接 | **15.2s 成功**。旧代码的截止线正是 15s——那次 `ms: 15043` 的失败不是"上下文超了"，是连接加首 token 就要这么久 |
+| 导读（短章，版权页） | 29.1s，`promptChars: 416`，`tokens 218/271`，`finish: stop`，摘要 89 字 |
+| 导读（长章） | 40.5s，正文被裁到 `promptChars: 1030`、`truncated: true`，仍返回完整 JSON |
+
+顺带一条事实：这台 Ollama 的 ICMP 不通（Windows 防火墙），TCP 11434 通。所以"ping 不通"不能
+当作不可达的证据，判断要走真正的 HTTP 调用。
+
+### 未验证的部分（如实记）
+
+- **长对话的多轮裁剪仍只在单元测试里**。真机上跑通了导读（单轮 + 裁剪），没有跑"续聊十几轮
+  然后看旧轮次被丢"；`fitTranscript` 的对偶丢弃有针对性测试，但那是代码层面的保证。
+- `EstimateTokens` 不是 tokenizer。实测中文 1030 字进 4096 窗口没被截第二次，与"约 0.6 token/字"
+  的估算相符；极端情况（emoji、生僻汉字被切成多段）仍可能低估，靠 1/16 余量兜。真出问题时
+  日志里有 `promptChars` 与 `tokens` 可对。
+- **配置值必须和服务端一致，App 无法校验**。填 131072 而 Ollama 仍是 4096，会照旧超限——
+  现在会看到那句人话报错，但不会自动修好。
+- **老 profile 迁移后 `contextLength` 为空，按 8192 算**。如果它的服务端其实是 4K（Ollama 默认），
+  App 仍会多送一截，由服务端静默截断——不会报错，只是导读质量打折。这台手机上的 Ollama profile
+  就是这么一路走到真机测试的，最后是手填 4096 才对齐。要不要在迁移时按地址猜一个值，取决于
+  读者能不能接受"猜错了也看不出来"。
+
+## ADR-58 idx 为 0 的文档：层级还在，动作也该在
+
+**问题。** 用户报"书架页面点击，没有响应，启动也不是立即到书架页面"。真机坐实：先在
+`/me` 上（`history.state.idx === 0`，文档是整页加载的），点底部"书架" tab —— **完全没反应**，
+`/vocab`、`/ai` 一样。而同样的点击从 `/` 走到 `/me`（idx 1）之后是好的。
+
+`MobileTabs` 里书架 tab 只有一条路：
+
+```ts
+if (t.to === '/') {
+  if (idx > 0) nav(-idx);
+  return;          // idx 0 时什么都不做
+}
+```
+
+它假设"idx 0 = 已经在根上"。这个假设在 ADR-25/26/57 的同一个场景里不成立：Android 恢复被
+回收的应用、深链、任何不是"先落在书架"的进入方式，都会让 react-router 以 `idx = 0` 启动在
+**任意** URL 上。层级是真的，历史栈是空的。返回手势（ADR-57 的前一批）已经为这个状态补过
+`setUpTarget` 回退，tab 一直没补。
+
+**决定。**
+
+1. **书架 tab 在 idx 0 时 `replace` 到 `/`**，而不是 return。书架是根，替换之后仍然是唯一的
+   条目，一次返回就是退出——和"从 `/` 进 tab"的语义一致。
+2. 其余 tab 不变（idx 0 → push，idx 1 → replace）。它们在 idx 0 时 push 会让返回落到"文档
+   恢复时所在的那个 tab"而不是书架，但那不是死路，也没有被报过；不为它增加分支。
+3. 门禁 `back-up.cjs` 加三行：`/me`、`/vocab`、`/ai` 作为孤立文档加载后，点书架 tab 必须到
+   `/` 且 `idx` 仍是 0。把 `else nav(...)` 去掉，三条一起红。
+
+**为什么不顺手改启动页。** `MainActivity.loadApplication()` 固定
+`webView.loadUrl("https://wails.localhost/")`，每次 Activity 创建都从根开始，所以"冷启动不是
+书架"不是会话恢复造成的。实测（`JEF-AN00`，force-stop 后 monkey）：**1.5 秒内**书架完整显示，
+前 ~1 秒是一块系统灰屏（WebView 还没画出第一帧）。那是启动开销，不是落地页错误；要改就得改
+原生主题或加启动图，属于另一件事。
+
+**未验证的部分。** 只测了三个 tab 根作为孤立文档；`/` 本身作为孤立文档没有变化（本来就是根）。
+
+## ADR-59 一份文档装两章：名字和步进跟 nav，位置仍跟文档
+
+**问题。** 用户报《邓小平时代》两件怪事：进书就落在 15 章末尾；从目录跳到 16 章后退出再进，
+又回到 15 章末尾。追代码时顺带撞出第三件：在 15 章尾部点「下一章」会到 17 章，整本 16 章
+被跳过。
+
+**现场。** 这本书 **18 个 spine 文档、33 条 nav**，两条 nav 指向同一个文件：
+
+| 目录项 | href |
+| --- | --- |
+| 第15章 | `index_split_009.html#filepos1406264` |
+| 第16章 | `index_split_009.html#filepos1500047` |
+
+进度本身是对的：`reading_progress` 存 `chapter_id` + `position_offset`（排版无关的字符偏移），
+20:31 那次写入的 offset 就在 16 章标题那一页的页首。错的只有两处，而且都是"拿文档当章"：
+
+1. 顶栏、桌面 chrome、听书条、锁屏通知取的 `chapters.title` 是**文档级**的，于是 16 章的页面上
+   写着"第15章"。恢复时按 offset 落回同一页，名字照旧错——这就是"又回到 15 章末尾"的全部内容。
+2. `next = chapters[idx + 1]`，在 15 章尾部点下一章直接到 `split_010`（17 章），16 章被跳过。
+   位置在 16 章标题那一页时它碰巧正确，所以一直没被发现。
+
+**决定。**
+
+1. **位置身份不变**：`(chapter_id, 字符偏移)`。这是 EPUB 里位置的形状——CFI 也只有「spine 步 +
+   文档内 DOM 步」两层，规范里没有"章"这一层；`spine` 定义阅读顺序的**单位是 content document**，
+   nav 只是标签，`page-list` 才是纸书页码且可缺。
+2. **名字跟 nav**：每份文档渲染后建一张 `sections` 表（nav 锚点的 `data-anc` + `anchorOffset`
+   字符偏移），页面属于"锚点已越过本页底边的最后一条"。字符偏移不随字号/旋转/键盘变化，所以
+   一章只建一次。
+3. **步进跟 nav**：`stepChapter(±1)` 走同一张表的相邻行，只有到该文档最后一条 nav 才落到相邻
+   文档。按钮的可用状态也由同一行推出（`sectionStep`），所以"顶栏说第16章、下一章却回第15章"
+   这种自相矛盾在结构上不成立。
+4. **nav 没覆盖的文档退回文档标题**（封面、合集续页）：该文档一行小节都没有，命名与步进都自然
+   退回原行为，ADR-36 的不变量不动。
+
+**否决。**
+
+- **A 的纯命名版（只改名字、不动步进）**：会让"第15章 → 点下一章 → 第17章"从隐性问题变成显性
+  矛盾，等于修一个、暴露一个。
+- **B：把 nav 小节升成一等位置**（进度/书签/百分比都记小节，页数按小节算）。它真正贵的那块是
+  "让小节从新页开始"——必须在净化后的 DOM 里按锚点把段落一分为二再加 `break-before: column`，
+  牵动页数、标注偏移、听书 span 映射，而 CSS 分片在 EPUB 里只要求阅读系统"可以"支持，Android
+  WebView 未验证。花四天赌一个标准不背书、平台不保证的表现层效果，不划算。
+- **C：导入时按 nav 锚点切分文档**（让容器和书的结构一致，最"标准"的彻底解）。留作后手：成本在
+  迁移已有书（标注/书签的 offset 按文档计，切完要重映射），但它是离线可验的，不属于运行时猜测。
+
+**证据。** 门禁 `web/e2e/section-title.cjs` 13 项，合成一本"一份文档装两章 + 一份文档不在 nav 里"
+的书：下一章落小节且标题确实在屏幕上、末小节落下一文档、目录跳转命名、退出再进入仍命名、
+无 nav 文档保留自身标题。改前 8/13（红在命名 3 项、步进 2 项），改后 13/13。
+
+**真机复测（`JEF-AN00`，同日）。** 15 章页（42/119）→ 下一章 → 第16章页（117/119）→ 下一章 →
+第17章；退出再进入回到 117/119 且顶栏仍是第16章。**同时暴露出第二个 bug**——恢复位置本身会漂
+（同一路径进去落在 99/119），根因与命名无关，见 ADR-60。
+
+判断用的是"页底边"，即标题进入本页就换名，页面本身仍从上一章的尾巴开始——这是本 ADR 明确接受的
+让步，要改只能走 C。
+
+## ADR-60 重排之后跟文字，不跟页码
+
+**问题。** 修完 ADR-59 之后，真机复测又撞出第二个症状：站在第16章那一页（117/119），退出再进入
+（或冷启动）会回到 **99/119**，早了整章的五分之一。用户最初报的"进去还是 15 章末尾"里，有一半
+是它：名字换了，位置却退回去了。
+
+**现场（真机 CDP 探针，临时全局量，验完已撤）。** 保存和读回都是对的：
+
+- 停在 117 页，`SaveProgress` 写入 `position_offset=37473`、`page_count=119`；
+- 重载后 `GetProgress` 原样返回 37473；
+- 落点 98 页。
+
+一次挂载在这台机器上要走三趟测量：
+
+| 趟 | cols | pageCount | mapLen | 这一趟做了什么 |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 1 | 0 | 还没排版，`offsetMap` 为空 |
+| 2 | 103 | 101 | 1049 | 恢复在这一趟被消费：`pageIndexForOffset(37473) = 98` |
+| 3 | 123 | 119 | 1049 | 重排后走 `keepOffset`：`pageStartOffset(98)` → 还是 98 |
+
+三趟的 `cw/ch/stride` 完全相同，差别只在**文字度量**——第 2 趟的列条只有 103 列，第 3 趟 123 列
+（阅读字体在首趟之后才生效）。同样的文字，一趟排成 101 页，一趟排成 119 页。
+
+**根因。** `keepOffset` 是"重排时保住同一段文字"的唯一凭据，但它在 `buildOffsetMap()` **之后**才
+读 `pageStartOffset(pageIndex)`。map 已经换成新布局，于是它保住的是"第 98 页"这个**编号**在新布局
+里对应的文字——正好是它想避免的那件事。而恢复意图已经在第 2 趟被消费掉，第 3 趟没有任何东西还
+记得 37473。ADR-36/ADR-59 建立的"位置 = 字符偏移"是对的，丢的是这个偏移在重排时被谁记住。
+
+**决定。**
+
+1. `keepOffset` 在 `buildOffsetMap()` **之前**取：先在读者正看着的布局里读出"屏幕顶部那段文字的
+   偏移"，再去新布局里查它落在第几页。顺序反了，整个机制就只剩页码。
+2. map 记下它所属的文档（`mapCidRef`）。章节切换后旧 map 仍留在 ref 里（没有任何地方清它），而
+   一个属于上一章的偏移查出来会指向眼前不存在的文字——所以只有 `mapCidRef === htmlChapterRef`
+   时 `keepOffset` 才成立，否则当作"没有可保的文字"，交给章节意图 / 恢复分支。
+
+**效果（真机）。** 同一路径：117 → 重载 117 → 书架往返 117。冷启动先显示 99/101，约 0.5s 后自愈到
+117/119 且顶栏第16章。`tsc` / `vite build` 干净。
+
+**留作已知行为。** 这一章在这台机器上首趟会量成 101 页、随后重排成 119 页（字体就绪时机），所以
+打开时会看到一次 101→119 的页码跳动。本 ADR 修的是"跳完之后还能不能回到原处"，没有动"为什么会先
+量短"——那属于字体加载时序，动它要碰 `document.fonts` 与 `scheduleMeasure` 的时序，另开。
+
+**门禁。** `web/e2e/restore-layout.cjs`：把窗口高度改小制造一次真实重排，断言 ①页数确实变了
+②页顶文字没变 ③页码跟着文字走了。改前 R2 必红（保的是页码），改后三项全绿。
+
+## ADR-61 固定版式的页，就按一张图渲染
+
+**问题。** 书架第一本《Hermione Granger》进去之后一张图都没有：整页只剩几行英文按顺序堆在左上角
+（"FIERCE FEMALES OF FICTION / HERMIONE GRANGER / HARRY POTTER…"），其余空白。书架的封面缩略图
+反而是正常的——所以第一眼会被当成"封面坏了"。
+
+**现场（真机导出的 `original.epub` 与运行中的 DOM）。** 这是一本 pre-paginated 的固定版式书：
+
+| 事实 | 值 |
+| --- | --- |
+| `content.opf` | `<meta property="rendition:layout">pre-paginated</meta>`、`original-resolution 870x1297`、带 smil 朗读 |
+| 每页 xhtml | `<div id="page003" style="position:absolute;left:0;top:0;width:870px;height:1297px;">` 里面全是绝对定位的 `<span id="word1">` |
+| 图在哪 | **只在 `styles/styles.css` 里**：`#page003 { background-image: url("../images/page003.jpg") }` |
+| 图片文件 | 都在：`OEBPS/images/page003.jpg …`，200–330 KB |
+| 渲染后的 DOM | 无 `<img>`，`getComputedStyle(...).backgroundImage === "none"`，`id` 已变成 `data-anc="page003"` |
+
+三处各自都"有理"，合起来把图抹掉了：
+
+1. **书的 CSS 从不加载**（ADR-20 的决定），所以 `#page003` 的 `background-image` 从没生效过。
+2. `RenderChapter` 的 `IdsToAnchors` 把**所有** `id` 改成 `data-anc`（目录锚点要这个），所以就算
+   加载了 CSS，`#page003` 也匹配不上了。这条不是 bug：`id` 必须让位给锚点。
+3. **ADR-20 的 `position: static !important`** 把文字层压成普通流，于是 870px 宽的一页塌成一列
+   断行——这就是那堆"word salad"。
+
+**决定。** 一页如果本质就是一整张图，就按一张图渲染：`RenderChapter` 在流式处理**之前**判一次，
+命中则整章返回 `<img src="data:…" alt="本页文字">`，图片由阅读器现有的 `max-width:100%` 规则
+缩到栏宽。判据是**结构**的，不用 OPF（OPF 不落盘）：
+
+1. body 的**第一个元素**是 `position:absolute`，且内联样式里宽度、高度都 ≥200px（页盒）；
+2. 该元素的 `id` 在章节自己 `<link rel=stylesheet>` 指向的样式表里有一条带 `url()` 的 `background`；
+3. 那个 url 在 `storage` 里真的存在。
+
+任一条不满足就退回原来的流式渲染——所以"图丢了"的书仍然能看到文字，而不是一个破图。
+
+**代价（写在这里，免得下次当 bug 报）。**
+
+- 这类页**没有可选文字**：原页面的文字层是图片内容的定位副本，去掉它不丢信息，丢的是选词、划线、
+  批注、以及听书的 span（这一章没有可朗读的文字）。
+- 章节 = 一页，页码显示 `1/1`；进度 offset 恒为 0。都是真的：固定版式没有"重排后的第几页"。
+- `alt` 保留本页文字（截断 300 字），屏幕阅读器和日志仍有内容。
+
+**否决。** 加载书内 CSS：ADR-20 的两条理由（抢宿主 `#root`/`.main` 选择器、绝对定位把书页带出栏）
+一条都没变。用 `transform: scale()` 缩放整页以保住文字层：需要一个 JS 量出来的缩放系数，牵动分页、
+offset 映射、标注偏移，而买到的只是"图片上的字可以被选中"。拒绝渲染并提示"不支持固定版式"：
+读者手里是一本打不开的书，比一页能看的图差。
+
+**后手。** 真正的固定版式渲染器（页盒按列宽缩放、文字层与 smil 朗读都保留）留给以后；入口就是
+`fixedpage.go`，届时把这里的 `<img>` 换成"缩放后的页盒"即可，渲染判据不用重写。
+
+**证据。** `app/internal/library/fixedpage_test.go` 3 项：整页图渲染成 `<img>` 且文字进 `alt`、
+图缺失时退回流式、普通段落即使有 background 规则也不会被当页图。
+
+## ADR-62 翻页的"交接"要有 leash：卡在中间的页面必须能自己结束
+
+**背景。** 章节翻页在触摸下不是"换一章"，而是**同一段滑动**：`next` 的那一页提前排在
+一屏之外（`TurnPeek`），手指把它拉进来，松手已过阈值就把 `peekHandoffRef` 立起来——peek
+继续盖着屏幕，真正的章节在背后加载，等 `measureAndLayout` 的一次测量把新章节的意图消费掉，
+才在同一帧里把拖动位移和 peek 一起放下。这样换章不会闪空。
+
+**问题。** 这个交接只有**一个**出口：`measureAndLayout` 里 `landed === true` 的那次。
+`landed` 要求 DOM 里真有目标章节并且意图还在。于是有两种情况没有出口：
+
+1. 目标章节的 `RenderChapter` 一直不 resolve（慢读、WebView 在请求中被冻结、桥调用卡住）。
+   没有新 html → 没有那次测量 → 交接永久成立。而 `beginDragTurn()` 和 `turn()` 都以它为
+   闸门，所以之后**每一次**拖动、每一次点击翻页都被静默拒绝。屏上停着半张页、页码消失，
+   手指再拖也过不去。门禁复现：把目标章的第二次 `RenderChapter` 挂住，2.6 秒后
+   `drag=-404`（整屏）、`class=turn-settle`，再拖两次仍是 `-404`。
+2. 拖动中途落下第二根手指。`onStart` 见 `touches.length !== 1` 就把 `active` 置 false，
+   而 `onEnd` 开头就是 `if (!active) return` —— 没人松手的这一页就停在最后那个 touchmove
+   的位置。
+
+**决定。**
+
+- 交接带 leash：`HANDOFF_MS = 2500`。没落地就当作没等来——清交接、丢掉拖动层位移与
+  turn 类、`dragTurnRef = null`，再回调 `onChapterStalled()`。阅读器那边把 `current` 退回
+  真正渲染着的那一章（否则标题与目录说的是那本没打开的书）、丢掉意图、重测一次。下一次
+  拖动就是一次新的尝试。
+- `onEnd` 在 `!active` 时也收尾：手里有页就 `releaseDragTurn(0, true)`（不提交，回原位）。
+  没人松手不等于没人握着。
+
+**否决。** "给 `RenderChapter` 加超时，让它 reject"——那会让一次慢读变成一次报错，而慢读
+本来会在两秒后自己成功；leash 只处理"屏幕上这半张页怎么办"，不替加载做决定。
+"交接期间也允许新拖动"——那会在新章节的 html 还没到的时候把 peek 拉走，露出旧章正文。
+"把 peek 改成同步等待"——换章就再也没有滑动，退回 ADR-45 之前的交叉淡入。
+
+**证据。** `web/e2e/pageturn-stall.cjs` 13 项：交接落地前的位移与类、2.6 秒后页面归位、
+peek 回到屏外、标题回到第 1 章、新拖动仍能跟随并回弹；第二条用双指落下复现"停在半路"。
+真机上另量了一遍（章节滚到末页、`window.go.app.Backend.RenderChapter` 打桩永不返回，这是
+`api.ts` 里留给验收脚本的注入缝）：拖层在 `-374` 停住，t+900ms 仍在，t+1400ms 回到 `none`、
+标题从第 6 章退回第 5 章；撤掉桩再拖，正常进第 6 章第 1 页。
+
+## ADR-63 从书里回到书架，要回到原来那一格
+
+**背景。** 书架是浏览的地方：滚到第 24 本、打开、发现不是今晚想读的、关掉——回到顶部就
+意味着每次都得重新找到第 25 本。
+
+**决定。** 记住 `.lib-scroll` 的 `scrollTop`，**存在模块内存里**，不进 `localStorage`：
+位置属于这一次浏览，重启应用还停在一半的书架等于"书架丢了开头"。键是
+`shelfId | sort | dir | tag | keyword`——同一个像素偏移在另一个排序里是另一个地方，搬过去
+只会把人丢在他没在看的书上。
+
+手机分页画 12 张，深位置需要第一页没有的卡片，所以恢复分两步：书到了读一次记忆，然后
+滚过去；如果浏览器把它 clamp 住了（目标之上的卡片还不存在），就再要一页、下一次提交再试。
+少了这一步，恢复会安静地停在第一页末尾。
+
+**但落位不等于站住**（这条是手机上才看见的）。落位本身很快——书架一出现 15~40ms 就到位，
+但约 150ms 后偏移自己变成 0：关掉一本书时书架会重排（刚读过的那本挪到前面去），WebView 在
+卡片重排后把偏移按 0 重置。
+
+第一版解释错了：以为是"重排让容器空了一帧，浏览器顺手 clamp"。按帧（rAF，60fps）量下来，
+归零那一帧容器**没有**空——卡片数 30 不变、`scrollHeight` 只从 2555 掉到 2503。真正的开关是
+**scroll anchoring**：给 `.lib-scroll` 关掉 `overflow-anchor` 之后，同一场景重排照旧发生
+（`scrollHeight` 2503→2529），偏移一次都没动（1914 一直在）。所以修复在 CSS 那一行，不在 JS。
+
+JS 侧的**按住**（`SCROLL_HOLD_MS` = 1.5s）留着当兜底：每帧检查，漂了就再写一次，并把真值写回
+记忆（归零那一笔已经覆盖过它）；`pointerdown` / `wheel` / `keydown` 一碰列表就松手，绝不和读者
+抢。有了 CSS 那一行，它平时是空转的。
+
+**代价。** 关掉 anchoring 意味着浏览器不再替我们维持"同一块内容停在眼前"：重排后同一个像素上
+是**别的书**。这和下面那条取舍是同一件事——要的是位置，不是内容。
+
+**否决。** 用 `history.state` / `sessionStorage` 存：路由被阅读器复用，前进后退的顺序不由
+书架决定，读回来的值属于哪一次浏览说不清。恢复成"打开的那本书在视口顶部"（按 id 找卡片）：
+换排序后那本书可能翻页还没画出来，而且用户要的是**原来的位置**，不是原来那本书。
+
+**代价。** 位置是像素，而排序是"最近阅读"——点开的那本会跳到第一位。所以严格说不是"整体错开
+一张"，而是：**它那一格空了，它上面的卡片下移一格，下面的原封不动**。真机实测（书架中段，
+点开 `Emma`）：
+
+```
+返回前   奈飞 | Jane | 若干        返回后  北回归线 | 奈飞 | Jane
+        Emma | 告别 | 邓                 若干 | 告别 | 邓
+      Hermione | 鲜衣 | 唐诗            Hermione | 鲜衣 | 唐诗
+```
+
+也就是说读者正在比较的其它书都还在原位，只有被他拿走的那一格补进了上一本。
+
+**否决"锚定视口顶部那本书"。** 顶部那本通常正是他点开的那本，而它已经在第一位——锚定它等于
+把他拽回书架顶部，恰好是这次要修的那个症状。锚定邻居（点开那格之后的那本，跟着它落回原处）
+能把这个空格也抹平，但邻居本身被读过时同样会跳，而且要多记一份 id 与偏移的对应；位置保真
+到"只有一格变化"时，不值得为它加一层会失效的规则。
+
+**证据。** `web/e2e/shelf-scroll.cjs` 11 项：首屏 12 张、滚到 4000px 后加载到 36 张、
+打开该位置上的书再返回，`scrollTop` 与"视口顶部那本"都要一致；从顶部再走一遍，回来仍在
+顶部；再开一轮重排场景（读完的书挪到最前），重排确实发生了，而偏移要一分不差地活下来。
+
+桌面 chromium 不会出现那个归零（它重排时保留偏移），所以门禁只能守"重排之后偏移还在"，外加
+一条**线人**：断言 `.lib-scroll` 的 `overflowAnchor` 仍是 `none`——那一行 CSS 是为手机加的，
+删掉它门禁不会自己红，只能靠这条提醒。真机上的量法：`requestAnimationFrame` 逐帧记录
+`scrollTop / scrollHeight / 卡片数`，归零前后各看一帧；关掉 anchoring 前后各跑一趟，前一趟
+1966 → 0（+155ms）→ 1914，后一趟 1914 从头到尾没动。
+
+## ADR-64 会话的游标归原生，进度归"正在读的那一句"
+
+**症状。** 四个，看起来互不相干：
+
+1. 息屏一会儿语音就断，多半停在章末；
+2. 来一通电话、导航播报一句，听书就结束了，挂断也不会自己续上；
+3. 通知栏的上一句/下一句在息屏时按了没反应；
+4. 边听边翻页，关书后再打开，落在的是翻到的那一页，不是听到的那一句。
+
+**共同的根因**是这个功能有"页面"和"原生"两个执行者，而它们对"谁在负责"的假设在黑屏那一刻
+互相矛盾：页面负责分句、排队、翻页、写进度；原生负责发声、前台服务、通知。屏幕一黑，前者
+被冻结，后者还在工作——于是所有"由页面决定"的东西都停在冻结前的样子。
+
+具体到每个症状：
+
+- **停在章末**：页面一次把**整章**塞进 `TextToSpeech` 的队列（这是息屏后唯一还活着的部分，
+  所以必须一次给够）。但队列只装这一章。读完最后一个字，`finished()` 发 `idle/drained` 给一个
+  冻结的 WebView，没人接；90 秒后 `drainGrace` 撤掉焦点、前台服务与通知。读者解锁看到的是
+  "停了，而且连暂停状态都没有"。
+- **来电就结束**：`focusListener` 对 `AUDIOFOCUS_LOSS` 和 `LOSS_TRANSIENT` 一样处理，一律
+  `stopInternal`。瞬时丢失（通话、导航播报）本该是暂停。
+- **通知栏按钮冻结时无效**：`dispatchCommand` 无条件 `evaluateJavascript` 把按钮转发给页面。
+- **进度劈叉**：页面的 600ms 防抖写"当前页"，会话在冻结期间写不了任何东西。一条记录，两个
+  写者，谁最后写谁赢。
+
+**决定。**
+
+**1. 句子的 id 带章：`cid:index`。** 一个裸下标只在"队列里永远只有一章"时成立。队列现在会
+跨章，返回时 `status().sid` 可能指向屏幕还没打开的那一章——没有章名就只能猜，而猜错的两种
+后果都是静默的：页面停在旧章，或高亮落到编号相同的另一句上。解析用 `lastIndexOf(':')`：
+章 id 是不透明字符串，允许带冒号，下标不允许。
+
+**2. 会话把下一章也排进队列。** 这是"整夜不断"的核心。会话在开始朗读时（以及每章开头）
+取一次下一章的可朗读文本（`RenderChapter` + 净化 + 分句，复用翻页用的 `peekCache`），把
+句子按 `下一章id:0..n` 追加在队列后面。于是章节边界不再是队列的终点。
+- 已经排过的章不重复排（`pushedByCid`），否则换章时整章会被读第二遍。
+- 空章（固定版式、只有图）不预排，并且**醒着时会主动跳过去**：走到一页扫描图上停住，比
+  章末停下更莫名其妙。
+- 只有系统引擎预排。在线音色是页面里的 `<audio>`，它的"队列"活不过一次冻结，预排没有意义。
+
+**3. 队列在原生，按钮就由原生答。** `TtsBridge` 保留一份"已交给引擎的句子"的镜像与游标
+（`submitted` / `cursor`）。通知栏、锁屏、耳机、来电插播这些入口先问原生：有队列就原生处理，
+没有（在线音色）才转发给页面。`TextToSpeech` 没有"删掉已入队的一条"这种操作，所以跳句 =
+`stop()` + 从新游标重新提交；镜像就是为了能重新提交。
+
+**4. 暂停不丢队列。** 页面的暂停原本是 `clear()`，回来时从当前句重新排整章。现在原生
+`pause()` 保留队列与游标，`resume()` 从被打断那一句重读（平台没有"从句子中间继续"，重读一句
+是播客的做法）。
+
+**5. 瞬时焦点丢失 = 暂停，不是结束。** `LOSS` 结束会话，`LOSS_TRANSIENT` 暂停并记住
+`resumeOnFocus`，`GAIN` 回来续读。
+
+**6. 看门狗。** 引擎进程被杀时 `onDone` 不会来，`inflight` 永远不归零，页面以为还在读。
+`onRangeStart`（API 26+）每次刷新"最近一次有进展"的时刻；60 秒没有进展就判定引擎已死，
+`stop()` 后从句首重读那一句，并发一条 `engine_stalled` 到日志。60 秒的依据：单句上限 110 字，
+1× 语速约 30 秒。
+
+**7. 进度只有一条，会话期间由会话写，语义是"正在读的那一句"。** `reading_progress` 以
+`book_id` 为主键、单位是章内字符偏移，`chapterSpans` 里每句的 `span.start` 正是这个坐标系，
+所以"记句子"不需要第二个字段。规则是**会话期间只有会话写**：每 10 句或 15 秒写一次
+（`SetMaxOpenConns(1)`，按句写太密），暂停、跳句、换章、退出、离开阅读器时立刻写。页面的
+两个防抖写者（分页/滚动）在会话期间改用会话的偏移；会话结束后才回到"当前页"。
+翻页看一眼不是改进度——这是这次明确选的语义。
+
+**8. 高亮跟着"句子在哪一页"，不跟"是否跟随"。** 跟随（页面自动翻过去）和上色（把正在读的
+那句画出来）原来是同一个开关，所以手动翻页会把高亮一起清掉，翻回来也不会再画。现在
+`pauseFollow` 只停跟随，然后按"当前句是否在显示的页上"重画一次：句子不在这一页就自然没有
+框（`paintListen` 本来就按可视舞台过滤行框），翻回那一页自然又出现。
+
+**9. 常驻准星。** 听书栏原来把"回到朗读"藏在副标题那行小字里，只有离开时才出现。现在是一个
+常驻按钮（`aria-label="回到听读位置"`），跟随中禁用而不是隐藏——需要在迷路之前就找得到它。
+360px 下七个控件，靠 `@media (max-width: 400px)` 收窄内边距与按钮宽度让出位置，实测
+`scrollWidth === clientWidth`、标题仍有 96px。
+
+**10. 一个容易被忽略的坑：`html` 和 `current` 不是同时到的。** 章节 id 在选中的那一刻就变了，
+文档要等一次 `RenderChapter`。会话原来拿 `current` 当"这堆文字属于哪一章"，于是在中间那一帧
+把旧章的句子登记到了新章名下——等真正的文档到了，那次换章又被当成"读者自己跳的章"，队列被
+清掉重排，整章被读第二遍。现在传给会话的是 `htmlChapterRef.current`（DOM 里那份文档的章），
+两者永远一致。
+
+**否决。** 把取音泵整个搬进 Go（我们最早说的"C 方案"）：`WailsBridge` 的 JNI 只有固定几个导出，
+Java→Go 有通用入口（`handleRuntimeCall`），**Go→Java 没有**——没有任何"从 Go 调到 app 的 Java 类"
+的通路。真要这么做得先改 Wails 的 Android driver 或引入 gomobile bind，代价与收益不匹配。
+可行的形态是反过来的：会话（队列、游标、通知、前台服务）留在 Java，Go 只在被调用时提供文本。
+另一条否决：让分句逻辑在 Go 里再实现一遍——`chapterSpans` 跑在净化**之后**的 DOM 上，复刻它
+等于复刻半个净化器；现在由页面把分好的句子推给原生，原生从不需要知道分句规则。
+
+**证据。** `web/e2e/listen-chapter.cjs` 8 项（下一章确实排在队列后面、顺序不乱、进入下一章时
+打开它落在那一句、整章不被排第二遍、进度跟着进新章、高亮在新章）；`listen-band.cjs` 9 项
+（准星常驻且跟随中禁用、360px 不溢出、翻走消失、翻回出现、准星把页面带回语音处）；
+`listen-resume.cjs` 9 项（冻结后按 `cid:index` 对账，含跨章）；`listen-follow.cjs` 16 项、
+`listen-native.cjs` 16 项、`listen-start.cjs` 7 项、`listen-retry.cjs` 8 项。原生侧的
+暂停/续读/跳句/看门狗/焦点分流只有真机能验，2026-11-12 在 JEF-AN00（360×758 CSS px）上实测：
+
+- **息屏跨章**：在第 1 章第 95/121 句（第 10 页）起听，息屏 185 秒后解锁回应用——界面在
+  **第 2 章**「鲜血梅花」第 28/338 句、第 4/32 页，高亮在那一句上，仍在播。桥的 `status()`
+  此时 `sid=…:27`、`total=662`（第 1 章余下的 26 句 + 第 2 章 338 + 醒后补排的第 3 章 298）：
+  队列真的跨过了章节边界，且换章后重新预排也没有重复。
+- **冻结时按钮归原生**：息屏 35 秒后发 `KEYCODE_MEDIA_PAUSE`（与通知栏按钮同一条
+  `dispatchCommand` 通路），阅读当场停在 75/338；桥 `paused=true`、`speaking=false`、`sid=""`、
+  `cursor=101`。90 秒后 `drainGrace` 收尾，`MediaSessionService: Destroying
+  com.wails.app/EpubMakerListen` 与通知一起消失。
+- **续读不重排整章**：解锁后页面按桥的状态落到 75/338、按钮变「继续朗读」；按播放，`resume()`
+  返回 true，从游标往下读（75→80），`cursor` 101→103，整章没有被重新提交。
+- **一条进度**：退出阅读器后书架这本书从 13% 变 17%，重开回到第 2 章第 7/32 页（同一句附近），
+  没有第二条记录、也没有"记在翻到的那页"。
+
+自测时踩到一个坑，写下来免得下一个人当成对账失效：**亮屏但停在锁屏**时
+`document.visibilityState` 仍是 `hidden`（`dumpsys window | grep isKeyguardShowing` 可确认），
+`visibilitychange` 不会带来一次 visible，于是页面照旧显示息屏前的数字——必须先解锁再读状态。
+
+## ADR-65 听书时，页面是输出，不是输入
+
+**症状。** 听书开着，手一碰正文就弹出单词卡；手指压在段落上稍微久一点，划词工具条浮上来，
+正好盖住听书栏和正在读的那一句。想安静地听一章，得跟自己的手指较劲。
+
+**决定。** 会话存在期间，页面上的点击与长按**一律不作数**：不开词卡、不开标注弹层、不跟脚注
+链接、不开 chrome。保留的只有翻页（横向 swipe，以及读者自己开的"点两侧翻页"，那是一次翻页
+不是一次菜单），以及听书栏自己的控件。判定用**会话**（`listen` 非空）而不是"有没有声音"
+（`playing`）：暂停也是听书模式，否则行为会随声音一开一停来回抖。
+
+**三条出口，分工明确。** ✕ 结束会话回到普通阅读；硬件返回**先退听书、再退书**
+（`useBackClose(listening, stopListen)`）；退书之后才是书架。没有第三条——退书的可见按钮就在
+被屏蔽的 chrome 里，这是有意的：听书时读者唯一想要的"退出"是先退出这个模式。
+
+**为什么不是只屏点击。** 长按比点击更容易误触（手指压在页面上而不是点一下），而它的产物更吵：
+选区本身会把整行文字染成底色，工具条再压一层。只屏一边等于留一扇后门。
+
+**为什么不靠 CSS。** 本应用的划词是**程序化**的：触摸下 `user-select` 在正文上是关的（原生
+长按在 multicol 布局里会选中整个内容盒，见 ADR-43 相关的"整面变暗"），选一个字靠
+`selectWord()` 自己 `Selection.addRange()`。`user-select: none` 管得住浏览器的长按，管不住
+`addRange`。所以闸门在代码里（`hitWord` 返回 null、`routeTap` 顶部返回），CSS 只留作兜底，
+挡原生菜单与点击高亮。
+
+**否决。** ① 听书时保留 chrome：目录与书签确实是听书时也想用的东西，但代价是整段正文被两条
+工具条夹住，而"我想跳章"可以用翻页走到章末（换章会重建队列，已实测）；要查词就先 ✕，退出
+成本是一次点击。② 给听书栏再加一个"退出书籍"按钮：360px 下七个控件刚好不溢出，第八个要挤掉
+语速或设置。
+
+**证据。** `web/e2e/listen-quiet.cjs` 11 项，其中 Q0 与 Q7 是**对照组**——同一个坐标、同一次
+点按，没有会话时必须弹出单词卡，否则 Q1 的"没弹"证明不了任何事。Q4 直接断言
+`getSelection()` 为空且无 `.sel-toolbar`；Q8 断言第一次返回 `handled=true` 且仍在 `/read`，
+第二次才回到 `/`。
+
+## ADR-66 在线音色：一条连接读一章，不是一句一次握手
+
+**症状。** 黑屏听久了，句与句之间的空隙越来越长。翻设备日志：`edge slow` 从开局的 1.5–1.8 秒
+涨到 9–14 秒，中间还夹着 `dial tcp: lookup speech.platform.bing.com: no such host`；而页面侧的
+`静默` 均值一直是 2ms——取音被预取掩盖着，一旦掩盖不住，露出来的就是几秒的静音。
+
+**为什么。** `TtsEdge` 每句 `websocket.Dial` 一次、`defer conn.CloseNow()`：DNS、TCP、TLS、
+upgrade 全部每句重付。暖网络下这就是 `edge slow` 里那条恒定的 1.5 秒地板（阈值恰好也是 1500ms，
+所以每条都刚好越过）；息屏后预取窗口（4 句）一次性并发四拨，把睡着的射频连着唤醒四次，单拨
+退化成 9–14 秒，DNS 还没醒时直接 `no such host`。
+
+**决定。** 连接留着，按“租借”用：`edgeLease` 取一条闲置连接（没有就拨一条），一个回合用完
+`edgeReturn` 放回。池子 3 条——预取窗口是 4，够覆盖一次突发，又小到走开时没有东西要清理。
+两个约束写在代码里：
+
+- **一条连接同一时刻只给一个调用者。** 播放器会并发预取几句，两个写者往一条 WebSocket 上写会
+  交错，各自读到对方的音频。`TestTtsEdgeConcurrentSentences` 让四个调用者并发跑，每个都必须拿回
+  自己那句。
+- **闲置 4 分钟退休**（`edgeConnMaxAge`）。URL 上的 `Sec-MS-GEC` 是 5 分钟一桶，端点对一条活得
+  太久的连接会怎么处置无从得知；每几分钟重拨一次的代价可以忽略。
+
+**失败只重拨一次。** 保留的连接可能被端点回收（`TestTtsEdgeRedialsAfterTheEndpointHungUp` 让
+服务端每回合后断开，客户端必须自己重拨）。但只重拨一次：真断网时要报告，不能在循环里转。
+
+**还带了一个防串台的东西。** 共用连接时，上一句迟到的音频帧可能被当成这一句的音频。每回合生成
+新的 `X-RequestId`，二进制帧头里带着它的才收；帧头一个字都不带时照收——头是端点的自由，不是
+我们的契约。
+
+**证据。** `tts_test.go` 三个本地服务器的用例（`httptest` + `coder/websocket.Accept`，握手次数
+就是断言对象，不依赖微软那台机器）；真端点那边 `EPUBMAKER_TTS=1 go test ./internal/app -run
+TestTtsEdge` 两句 1.97 秒跑完——改前每句一次握手，两句至少 3 秒。
+
+## ADR-67 一回合等不到回音，就换一条连接
+
+**症状。** 2026-11-16 早上黑屏听着，7:48:42 这一章读完，之后近一分半没有任何声音，然后自己恢复。
+退出时的统计看着挺好（`取音 均 4ms`、`静默 均 2ms`），因为它记的是"音频已经在手上之后"的空隙，
+而这段等待发生在取音预取里。
+
+**日志里的时间线。** 换章那句话落在一个空章节上（`这一章没有文字，跳过`），紧接着新章的四个预取
+同时发起：
+
+    07:48:43.533  edge failed  no such host                     13ms
+    07:48:43.563  edge failed  no such host                     47ms
+    07:49:05.078  edge failed  read: connection reset by peer   8174ms
+    07:50:02.311  edge failed  context deadline exceeded        45033ms
+    07:50:16     句间停顿偏长 · 句 3
+
+**为什么。** 前两条是 DNS 没答上来（息屏后射频刚醒，或 DNS 缓存过期），快，无害。后两条才是要命的：
+连接**握手成功**，请求也写进去了，然后对端不说话。一个半死的 TCP（息屏时射频丢了链路、端点把闲置
+连接悄悄丢掉）不会自己报错——`conn.Read` 只会一直等。而当时唯一的钟是整句那 45 秒的预算，于是
+"等不到回音"这件事要花 45 秒才被发现，四个预取一起撞上就是一分多钟的静音。
+
+**决定。** 一回合单独有一个首帧预算：`edgeFirstFrame = 2.5s`。收到**任何**一帧（`turn.start` 或第一
+帧音频）就把它取消，剩下的传输继续用整句的预算。收不到就作废这条连接、按既有规则重拨一次。
+整句预算同时从 45s 收到 20s：那 45 秒本来是为了"冷拨 + 一个长句"，现在冷拨有首帧超时兜着，
+不需要拿它当灭活检测器用。
+
+2.5s 这个数值不是拍的：暖网络下最慢的一句端到端 1002ms（`取音 最慢` 那一列），冷拨四条并发时
+首帧仍然只要几百毫秒（2026-11-16 09:04 复测：四条并发 1704/1814/1853/1914ms，其中大头是握手）。
+反过来，它必须远小于人耳能忍的空隙，而不是远小于 45 秒。
+
+**被否决的两条。**
+
+- *给 DNS 加缓存*。前两条 `no such host` 13ms 就回来了，它们不是这 80 秒的原因；缓存只能让这类
+  失败更快发生，不能让已经半死的连接变活。
+- *把退休线从"年龄"改成"闲置"*。换章时那几条连接是一起拨的，闲置时间也一致，改成闲置退休只会
+  把四个重拨挪到另一个瞬间，不减少任何一次等待。
+
+**顺手修的。** 重拨失败时返回的是第一次的错误，第二次为什么失败被丢掉了——`ms=45033` 那条日志里
+看不出重拨到底连没连上。现在两条原因都在错误里。
+
+**证据。** `TestTtsEdgeGivesUpOnASilentTurn`：本地服务器接受连接、收下请求、永不回帧，断言 10 秒内
+返回错误；改前实测 45.01s，改后 5.02s、2 次握手。真机 2026-11-16 09:05–09:12 息屏听完整章，中间
+换章一次，零 `edge failed`、`取音 最慢 612ms`——那一轮池里的连接还没到退休线，所以没有触发这条。
+
+## ADR-68 听书期间不熄屏
+
+**症状。** 黑屏听十几分钟后彻底停住，日志里那段时间一行都没有。2026-11-17 早上的设备日志：
+
+    07:39:11  开始朗读 第 873/1076 句
+    07:57:38  统计 140 句
+    07:59:52  最后一行（edge slow 2189ms）
+              ← 14 分 48 秒，零日志，零 edge failed
+    08:14:40  解锁后第一行：心跳 page 157
+    08:14:46  退出听书，停在第 157 句
+
+`logx` 是 `os.OpenFile` + `Write` + `Close` 同步落盘：只要进程还在跑，就不可能十五分钟不写一行。
+所以不是"取不到音"，是整个 app 被挂起了——页面连"再要一句"都没做出来。同一本书插着 USB
+复测 18 分钟（09:10–09:27），日志每 90 秒稳定 +10~17 行，一次没断。分界线是**电源状态**。
+
+**为什么常亮是唯一有效的开关。** 进程层面该做的都做了：`WailsForegroundService`（media 类型 +
+MediaSession）、`PARTIAL_WAKE_LOCK`、媒体通知。它们保得住 Go 的 goroutine，但保不住 WebView
+的页面生命周期——页面被判后台就冻结，而冻结的页面既不会要下一句，也不会把下一章交出去。屏幕亮着，
+页面就是可见的，冻结这件事根本不会发生。
+
+顺带揪出一条真实的 bug：唤醒锁是 `acquire(10 * 60 * 1000)`，靠 `speak()` 和 `startSession()`
+续期。系统引擎每句都 `speak()`，所以没事；在线音色的声音走页面里的 `<audio>`，**一次 `speak()`
+都不调**，锁在开场十分钟后自动失效，CPU 于是可以挂起。两个原因叠在一起，才显得"网越好越容易停"。
+
+**决定。**
+
+- 听书播放期间持有 `FLAG_KEEP_SCREEN_ON`（`EpubMakerNative.setKeepAwake`，`ExportShareBridge`
+  转给 `MainActivity`）。前端只在 `listen.playing` 时为真：暂停就不是在听了，让手机睡；退出、
+  离开阅读页一律释放，否则书架会一直亮着。
+- 默认开，`设置 → 阅读 → 听书时保持屏幕常亮` 可关。关掉的场景是真的：放口袋里听、插着电听车程，
+  那时候屏幕亮一小时纯粹是浪费，而系统引擎的队列在原生侧，本来就抗冻结。
+- 唤醒锁改成会话期间续期（`watchdogTick` 每 10 秒），超时仍然保留——崩溃时不能留下一个永不释放
+  的锁。
+
+**没做的。** 不申请 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`，也不去引导用户改华为的启动管理：
+那需要用户点同意，而同意之后仍然不解决"页面被冻结"（Doze 白名单管的是网络与任务，不是 WebView
+的可见性）。等常亮这一版在真机上跑一段时间再说。
+
+**证据。** 门禁 `listen-awake.cjs` 6 项：开始 → `[1]`、暂停 → `[1,0]`、继续 → `[1,0,1]`、
+退出 → `[1,0,1,0]`、不重复调用、开关关掉时一次都不调。真机验证要在解锁状态下量（手机一旦锁屏
+就进不去），所以这一条留到下一轮实机听书时确认：`dumpsys power | grep mWakefulness=` 在听书
+期间应恒为 `Awake`。

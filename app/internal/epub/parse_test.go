@@ -2,6 +2,7 @@ package epub
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"testing"
 )
@@ -25,7 +26,11 @@ func buildSampleEpub(t *testing.T) []byte {
 			},
 		},
 		Assets: []BuildAsset{
-			{Href: "images/cover.png", MediaType: "image/png", Content: bytes.NewReader(minimalPNG)},
+			{
+				Href:      "images/cover.png",
+				MediaType: "image/png",
+				Open:      func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(minimalPNG)), nil },
+			},
 		},
 	}
 	if err := BuildEpub(input, &buf); err != nil {

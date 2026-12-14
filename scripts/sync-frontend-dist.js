@@ -50,25 +50,49 @@ function listFiles(dir) {
   return out;
 }
 
-// Everything under assets/ that no root file mentions by name.
+// Everything under assets/ that the entry graph does not reach.
+//
+// The walk has to be transitive. Deriving the keep-set from the root files
+// alone was enough while the bundle was one chunk, but vite splits every
+// `import('…')` into its own file, and those chunks are named only inside
+// `assets/index-*.js` — a file the root haystack never read. The QR code was
+// the first casualty: `assets/browser-*.js` (the qrcode module) was pruned as
+// stale, so 二维码 never drew — on the phone and in the desktop build alike,
+// while `vite dev` kept working because it never prunes.
 function staleAssets(dir) {
   const assets = path.join(dir, 'assets');
   if (!fs.existsSync(assets)) return [];
 
-  const haystack = rootTextFiles(dir)
-    .map((f) => fs.readFileSync(f, 'utf8'))
-    .join('\n');
+  const roots = rootTextFiles(dir);
+  const haystack = roots.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
   // With no reference to any asset at all there is nothing to tell live output
   // from junk — most likely a half-finished build. Leave the directory alone
   // rather than empty it and silently ship an app that cannot boot.
   if (!haystack.includes('assets/')) return [];
+
   const files = listFiles(assets);
-  return files.filter((f) => {
-    const rel = path.relative(dir, f).split(path.sep).join('/');
-    // Match on the URL form: `assets/index-abc.js` or, for references created
-    // relative to the CSS file, the bare `index-abc.js`.
-    return !haystack.includes(rel) && !haystack.includes(path.basename(rel));
-  });
+  const byName = new Map(files.map((f) => [path.basename(f), f]));
+  // Match on the URL form: `assets/index-abc.js` or, for references created
+  // relative to the CSS file, the bare `index-abc.js`. A name is scanned for on
+  // any file already known to be live, so a chunk that only another chunk names
+  // is still kept.
+  const live = new Set();
+  const queue = [...roots];
+  const scanned = new Set();
+  while (queue.length) {
+    const file = queue.shift();
+    if (scanned.has(file)) continue;
+    scanned.add(file);
+    const text = fs.readFileSync(file, 'utf8');
+    for (const [name, full] of byName) {
+      if (live.has(name)) continue;
+      if (text.includes(name)) {
+        live.add(name);
+        queue.push(full);
+      }
+    }
+  }
+  return files.filter((f) => !live.has(path.basename(f)));
 }
 
 function prune(dir, label) {
