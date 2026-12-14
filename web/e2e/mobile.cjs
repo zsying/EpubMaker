@@ -122,6 +122,10 @@ async function main() {
             id: 'bk' + n,
             title: 'Shelf Volume ' + n,
             author: i % 2 ? 'Author A' : 'Author B',
+            // One tagged book, so the chip row exists and a keyword can hide
+            // every book that carries the tag — the state where the filter's
+            // own chip is the only way back.
+            tags: i === 1 ? ['科幻'] : [],
             createdAt: new Date(Date.UTC(2026, 0, i)).toISOString(),
           });
         }
@@ -642,6 +646,93 @@ async function main() {
     'the phone does not offer a file-based dictionary import',
     !headUi.dictBtn,
     `dictBtn=${headUi.dictBtn}`,
+  );
+
+  // A tag chip selects a category, and a keyword can then exclude every book
+  // that carries it. The chip row is rebuilt from whatever the keyword
+  // returned, so the active tag drops out of it — leaving the shelf filtered by
+  // something no pixel admits to, and an empty state whose "清空标签筛选" points
+  // at a control that is not on screen. The chip has to survive its own filter.
+  await page.locator('.lib-tag-chip').filter({ hasText: '科幻' }).tap();
+  await page.waitForTimeout(300);
+  const tagged = await page.evaluate(() => ({
+    cards: document.querySelectorAll('.book-card').length,
+    pill: document.querySelector('.shelf-pill-count')?.textContent.trim() ?? null,
+    chips: [...document.querySelectorAll('.lib-tag-chip')].map((b) => b.textContent.trim()),
+  }));
+  check(
+    'a tag chip narrows the shelf and the pill follows it',
+    tagged.cards === 1 && tagged.pill === '1 本' && tagged.chips.includes('科幻'),
+    JSON.stringify(tagged),
+  );
+
+  await page.locator('.lib-search-toggle').tap();
+  await page.waitForTimeout(250);
+  // 14 of the 30 books are "Author B"; the one tagged 科幻 is not.
+  await page.locator('.lib-head .lib-search-input').fill('Author B');
+  await page.waitForTimeout(500);
+  const tagEmpty = await page.evaluate(() => ({
+    empty: document.querySelector('.empty')?.textContent.trim() ?? null,
+    pill: document.querySelector('.shelf-pill-count')?.textContent.trim() ?? null,
+    chips: [...document.querySelectorAll('.lib-tag-chip')].map((b) => b.textContent.trim()),
+    cards: document.querySelectorAll('.book-card').length,
+  }));
+  check(
+    'a keyword that leaves the tag with nothing says so',
+    !!tagEmpty.empty && tagEmpty.empty.includes('标签「科幻」下还没有书'),
+    JSON.stringify(tagEmpty),
+  );
+  check(
+    'the pill counts the tag-filtered list, not the keyword results',
+    tagEmpty.pill === '0 本' && tagEmpty.cards === 0,
+    JSON.stringify(tagEmpty),
+  );
+  check(
+    'the active tag keeps its chip, so the filter can be undone',
+    tagEmpty.chips.includes('科幻') && tagEmpty.chips.includes('全部'),
+    JSON.stringify(tagEmpty),
+  );
+  await page.screenshot({ path: `${SHOTS}/m0c-tag-empty.png` });
+  if (tagEmpty.chips.includes('科幻')) {
+    await page.locator('.lib-tag-chip').filter({ hasText: '科幻' }).tap();
+    await page.waitForTimeout(400);
+    const untagged = await page.evaluate(() => ({
+      cards: document.querySelectorAll('.book-card').length,
+      empty: document.querySelector('.empty')?.textContent.trim() ?? null,
+      pill: document.querySelector('.shelf-pill-count')?.textContent.trim() ?? null,
+    }));
+    check(
+      'tapping the active chip drops the tag and shows the keyword results',
+      untagged.cards > 0 && untagged.empty === null && untagged.pill === '14 本',
+      JSON.stringify(untagged),
+    );
+  }
+
+  // Back to an unfiltered shelf: the paging case below counts from all 30.
+  // Whatever the keyword left behind has to be cleared here, or every later
+  // case measures a one-card shelf. Closing the field brings the full list back,
+  // which also brings the chips back — so the tag can be dropped now even in a
+  // build where it vanished along with its filter.
+  await page.locator('.lib-search-toggle').tap();
+  await page.waitForTimeout(500);
+  const leftOn = await page.evaluate(() => {
+    const on = document.querySelector('.lib-tag-chip.on');
+    return on ? on.textContent.trim() : null;
+  });
+  if (leftOn && leftOn !== '全部') {
+    await page.locator('.lib-tag-chip').filter({ hasText: '全部' }).tap();
+    await page.waitForTimeout(400);
+  }
+  const cleanShelf = await page.evaluate(() => ({
+    chips: [...document.querySelectorAll('.lib-tag-chip')].map((b) => b.textContent.trim()),
+    on: document.querySelector('.lib-tag-chip.on')?.textContent.trim() ?? null,
+    pill: document.querySelector('.shelf-pill-count')?.textContent.trim() ?? null,
+  }));
+  check(
+    'closing the search leaves the tag row and the full shelf',
+    cleanShelf.chips.includes('科幻') && cleanShelf.chips.includes('全部') &&
+      cleanShelf.on === '全部' && cleanShelf.pill === '30 本',
+    JSON.stringify(cleanShelf),
   );
 
   // The header ＋ opens the same import sheet as the FAB.

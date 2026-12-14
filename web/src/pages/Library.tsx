@@ -358,6 +358,17 @@ export default function Library() {
     for (const b of books) for (const t of b.tags ?? []) m.set(t, (m.get(t) ?? 0) + 1);
     return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
   }, [books]);
+  // The counts are built from the loaded books, so a keyword can take the
+  // active tag's books away and its chip with them. The chip has to outlive
+  // that: it is the filter's only visible surface and its only off switch, and
+  // a shelf narrowed by something no pixel admits to reads as books lost.
+  const tags = useMemo<[string, number][]>(
+    () =>
+      activeTag && !tagCounts.some(([t]) => t === activeTag)
+        ? [[activeTag, 0], ...tagCounts]
+        : tagCounts,
+    [activeTag, tagCounts],
+  );
 
   const sortedBooks = useMemo(() => {
     const base = activeTag ? books.filter((b) => (b.tags ?? []).includes(activeTag)) : books;
@@ -387,6 +398,14 @@ export default function Library() {
   // buys — so it keeps its size while a keyword is being typed.
   const shownCount =
     filtering && !shelfLocked ? sortedBooks.length : (currentShelf?.bookCount ?? books.length);
+  // Which hint belongs under an empty, filtered shelf. The keyword only emptied
+  // it when it matched nothing at all: if it matched books and the tag took them
+  // away, telling the reader to type something else is advice that cannot work.
+  const emptyHint = activeTag
+    ? books.length > 0
+      ? '清空标签筛选就能看到它们'
+      : '换个关键词，或清空标签筛选'
+    : '换个关键词试试，书名和作者都能搜';
   const totalRef = useRef(sortedBooks.length);
   totalRef.current = sortedBooks.length;
   // Whether the sentinel is currently mounted (cards remain). The observer
@@ -1395,7 +1414,7 @@ export default function Library() {
           </button>
         </div>
       ) : (
-        tagCounts.length > 0 && (
+        tags.length > 0 && (
           <div className="lib-tags" role="group" aria-label="按标签筛选">
             <button
               className={`lib-tag-chip${activeTag === null ? ' on' : ''}`}
@@ -1403,7 +1422,7 @@ export default function Library() {
             >
               全部
             </button>
-            {tagCounts.map(([t, n]) => (
+            {tags.map(([t, n]) => (
               <button
                 key={t}
                 className={`lib-tag-chip${activeTag === t ? ' on' : ''}`}
@@ -1493,11 +1512,15 @@ export default function Library() {
             {filtering ? (
               <>
                 <p style={{ fontSize: 15, marginBottom: 6 }}>
-                  {searchTerm ? `没有匹配「${searchTerm}」的书` : `标签「${activeTag}」下还没有书`}
+                  {/* Blame the filter that actually emptied the list: the
+                      keyword only did it when it matched nothing, otherwise the
+                      tag is what has nothing to show — "没有匹配「Author B」的
+                      书" about fourteen books would be a lie. */}
+                  {searchTerm && books.length === 0
+                    ? `没有匹配「${searchTerm}」的书`
+                    : `标签「${activeTag}」下还没有书`}
                 </p>
-                <p>
-                  {activeTag ? '换个关键词，或清空标签筛选' : '换个关键词试试，书名和作者都能搜'}
-                </p>
+                <p>{emptyHint}</p>
               </>
             ) : (
               <>
