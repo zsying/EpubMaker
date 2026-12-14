@@ -142,9 +142,11 @@ export default function WebDav() {
     stopped?: boolean;
   } | null>(null);
   /** The file being fetched right now, out of how many. */
-  const [importProgress, setImportProgress] = useState<{ done: number; total: number; name: string } | null>(
-    null,
-  );
+  const [importProgress, setImportProgress] = useState<{
+    done: number;
+    total: number;
+    name: string;
+  } | null>(null);
   // A batch is a loop of single-file calls, so stopping is a flag it sees
   // between files: the one in flight cannot be aborted, only not followed.
   const stopImportRef = useRef(false);
@@ -516,7 +518,8 @@ export default function WebDav() {
               <div className="wd-progress" role="status" aria-live="polite">
                 <div className="wd-progress-line">
                   <span className="wd-progress-count">
-                    导入 {Math.min(importProgress.done + 1, importProgress.total)}/{importProgress.total}
+                    导入 {Math.min(importProgress.done + 1, importProgress.total)}/
+                    {importProgress.total}
                   </span>
                   <span className="wd-progress-name" title={importProgress.name}>
                     {importProgress.name}
@@ -657,7 +660,11 @@ export default function WebDav() {
                         onChange={() => toggleSelect(e)}
                         title="选择以批量导入"
                       />
-                      <button className="btn sm primary" disabled={importing} onClick={() => void importItems([e])}>
+                      <button
+                        className="btn sm primary"
+                        disabled={importing}
+                        onClick={() => void importItems([e])}
+                      >
                         导入
                       </button>
                     </>

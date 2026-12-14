@@ -455,7 +455,8 @@ export default function Library() {
         // The clamp has already written its 0 into the memory this restore came
         // from. Put the real offset back once the cards are there, or the next
         // visit starts at the top again.
-        if (Math.abs(box.scrollTop - target) <= 2) rememberShelfScroll(scrollKeyRef.current, target);
+        if (Math.abs(box.scrollTop - target) <= 2)
+          rememberShelfScroll(scrollKeyRef.current, target);
       }
       if (performance.now() < until) scrollHoldRef.current = requestAnimationFrame(hold);
       else scrollTargetRef.current = null;

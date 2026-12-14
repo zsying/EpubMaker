@@ -426,7 +426,8 @@ export function usePageTurns(args: {
     }, HANDOFF_MS);
   }
 
-  function finishDragTurn() {    window.clearTimeout(dragEndTimer.current);
+  function finishDragTurn() {
+    window.clearTimeout(dragEndTimer.current);
     const d = dragTurnRef.current;
     // A committed swipe is the reader turning the page themselves: from here
     // the page is theirs and 听书 must stop paging it back. (A drag that was

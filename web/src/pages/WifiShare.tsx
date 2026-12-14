@@ -108,7 +108,12 @@ export default function WifiShare() {
   const copyIcon = (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <rect x="9" y="9" width="11" height="11" rx="2" stroke="currentColor" strokeWidth="1.8" />
-      <path d="M5 15V6a2 2 0 0 1 2-2h9" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <path
+        d="M5 15V6a2 2 0 0 1 2-2h9"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
     </svg>
   );
 
@@ -144,7 +149,9 @@ export default function WifiShare() {
           </div>
 
           <div className={`wifi-qr-label${qrFailed ? ' failed' : ''}`}>
-            {qrFailed ? '二维码生成失败，请直接打开下面的地址' : '用电脑浏览器扫码，或直接打开下面的地址'}
+            {qrFailed
+              ? '二维码生成失败，请直接打开下面的地址'
+              : '用电脑浏览器扫码，或直接打开下面的地址'}
           </div>
 
           <button
