@@ -159,12 +159,25 @@ func lanIPv4() (string, error) {
 	return ip4.String(), nil
 }
 
+// wifiUploadResult is the outcome for one uploaded file. The page renders
+// straight from Status/Title/Message — it never guesses by matching filenames
+// against freetext lists, which silently reported failures as "imported".
+type wifiUploadResult struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"` // imported | duplicate | skipped | error
+	Title   string `json:"title,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// wifiShareIndex serves the upload page. no-store keeps an old page (from a
+// previous app version) from being cached and shown after the contract moved.
 func wifiShareIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(wifiShareUploadPage))
 }
 
@@ -182,23 +195,25 @@ func wifiShareUpload(w http.ResponseWriter, r *http.Request) {
 	wifiShare.importMu.Lock()
 	defer wifiShare.importMu.Unlock()
 
-	out := map[string]any{"imported": 0, "duplicates": 0, "skipped": []string{}, "errors": []string{}}
+	results := make([]wifiUploadResult, 0, len(r.MultipartForm.File["files"]))
 	for _, fh := range r.MultipartForm.File["files"] {
-		name := filepath.Base(fh.Filename)
+		// Normalize Windows-style paths too: old browsers have sent
+		// "C:\fakepath\name.epub" as the filename.
+		name := filepath.Base(strings.ReplaceAll(fh.Filename, "\\", "/"))
 		if !strings.EqualFold(filepath.Ext(name), ".epub") {
-			out["skipped"] = append(out["skipped"].([]string), name+"（不是 .epub 文件）")
+			results = append(results, wifiUploadResult{Name: name, Status: "skipped", Message: "不是 .epub 文件"})
 			continue
 		}
 		// os.CreateTemp("") lands in /data/local/tmp on Android, which the app
 		// cannot write to — stage uploads inside the app's own data dir.
 		tmpDir := filepath.Join(config.Get().AppHome, "tmp")
 		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-			out["errors"] = append(out["errors"].([]string), name+": "+err.Error())
+			results = append(results, wifiUploadResult{Name: name, Status: "error", Message: err.Error()})
 			continue
 		}
 		tmp, err := os.CreateTemp(tmpDir, "upload-*.epub")
 		if err != nil {
-			out["errors"] = append(out["errors"].([]string), name+": "+err.Error())
+			results = append(results, wifiUploadResult{Name: name, Status: "error", Message: err.Error()})
 			continue
 		}
 		tmpPath := tmp.Name()
@@ -206,35 +221,38 @@ func wifiShareUpload(w http.ResponseWriter, r *http.Request) {
 		tmp.Close()
 		if err != nil {
 			os.Remove(tmpPath)
-			out["errors"] = append(out["errors"].([]string), name+": "+err.Error())
+			results = append(results, wifiUploadResult{Name: name, Status: "error", Message: err.Error()})
 			continue
 		}
 		book, err := library.ImportEpub(tmpPath, name, "")
 		os.Remove(tmpPath)
 		if errors.Is(err, library.ErrDuplicate) {
+			title := strings.TrimPrefix(err.Error(), "duplicate:")
 			wifiShare.mu.Lock()
 			wifiShare.dups++
 			wifiShare.mu.Unlock()
-			out["duplicates"] = out["duplicates"].(int) + 1
-			out["skipped"] = append(out["skipped"].([]string),
-				name+"（已有《"+strings.TrimPrefix(err.Error(), "duplicate:")+"》）")
+			results = append(results, wifiUploadResult{
+				Name:    name,
+				Status:  "duplicate",
+				Title:   title,
+				Message: "已有《" + title + "》",
+			})
 			continue
 		}
 		if err != nil {
 			wifiShare.mu.Lock()
 			wifiShare.fails = append(wifiShare.fails, name)
 			wifiShare.mu.Unlock()
-			out["errors"] = append(out["errors"].([]string), name+": "+err.Error())
+			results = append(results, wifiUploadResult{Name: name, Status: "error", Message: err.Error()})
 			continue
 		}
 		wifiShare.mu.Lock()
 		wifiShare.imports++
 		wifiShare.lastAt = time.Now()
 		wifiShare.mu.Unlock()
-		out["imported"] = out["imported"].(int) + 1
-		out["lastTitle"] = book.Title
+		results = append(results, wifiUploadResult{Name: name, Status: "imported", Title: book.Title})
 	}
-	writeJSON(w, out)
+	writeJSON(w, map[string]any{"results": results})
 }
 
 func copyMultipart(dst *os.File, fh *multipart.FileHeader) error {
@@ -255,6 +273,10 @@ func writeJSON(w http.ResponseWriter, v any) {
 // wifiShareUploadPage is the browser-side upload UI served to the computer.
 // Plain HTML+JS, no build step: it must work from any device that can reach
 // the phone, including old browsers.
+//
+// Layout is newest-first: a big batch prepends each row, and the tally stays
+// sticky at the top so the files currently uploading and the running outcome
+// counts are visible even when the list scrolls past the fold.
 const wifiShareUploadPage = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -263,6 +285,7 @@ const wifiShareUploadPage = `<!doctype html>
 <title>EpubMaker · Wi-Fi 传书</title>
 <style>
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 15px/1.6 system-ui, sans-serif; background: #f6f6f4; color: #333; }
   main { max-width: 560px; margin: 0 auto; padding: 24px 16px 48px; }
   h1 { font-size: 20px; margin: 0 0 4px; }
@@ -271,13 +294,22 @@ const wifiShareUploadPage = `<!doctype html>
           background: #fff; cursor: pointer; transition: background .15s, border-color .15s; }
   #drop.over { background: #eef6ee; border-color: #4a9; }
   #drop p { margin: 6px 0 0; color: #999; font-size: 13px; }
-  ul { list-style: none; margin: 16px 0 0; padding: 0; }
+  .summary { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 4px 14px;
+             margin: 16px -4px 0; padding: 8px 4px; background: #f6f6f4; border-bottom: 1px solid #e5e5e2;
+             font-size: 13px; color: #666; }
+  .summary b { font-weight: 600; color: #333; }
+  .summary .ok b { color: #2f8a67; } .summary .dup b { color: #b8722a; } .summary .err b { color: #c0392b; }
+  .summary .pending b { color: #3d7ea6; }
+  .summary .queued b { color: #888; }
+  ul { list-style: none; margin: 12px 0 0; padding: 0; }
   li { background: #fff; border: 1px solid #e5e5e2; border-radius: 8px; padding: 10px 12px;
        margin-bottom: 8px; font-size: 13.5px; }
+  li .fname { word-break: break-all; }
   li .bar { height: 4px; background: #eee; border-radius: 2px; margin-top: 8px; overflow: hidden; }
   li .bar i { display: block; height: 100%; width: 0; background: #4a9; transition: width .2s; }
   li.ok { border-color: #4a9; } li.dup { border-color: #db8; } li.err { border-color: #d66; }
   li small { color: #888; display: block; margin-top: 2px; }
+  li.ok small { color: #2f8a67; } li.dup small { color: #b8722a; } li.err small { color: #c0392b; }
 </style>
 </head>
 <body>
@@ -289,6 +321,14 @@ const wifiShareUploadPage = `<!doctype html>
     <p>可一次选择多个文件</p>
     <input id="file" type="file" multiple accept=".epub,application/epub+zip" style="display:none">
   </div>
+  <div id="summary" class="summary" hidden>
+    <span>共 <b id="s-total">0</b> 本</span>
+    <span class="ok">已导入 <b id="s-imported">0</b></span>
+    <span class="dup">重复 <b id="s-duplicate">0</b></span>
+    <span class="err">失败 <b id="s-error">0</b></span>
+    <span id="s-pending-wrap" class="pending" hidden>上传中 <b id="s-pending">0</b></span>
+    <span id="s-queued-wrap" class="queued" hidden>等待 <b id="s-queued">0</b></span>
+  </div>
   <ul id="list"></ul>
 </main>
 <script>
@@ -296,7 +336,12 @@ const drop = document.getElementById('drop');
 const fileInput = document.getElementById('file');
 const list = document.getElementById('list');
 drop.addEventListener('click', () => fileInput.click());
-fileInput.addEventListener('change', () => send([...fileInput.files]));
+fileInput.addEventListener('change', () => {
+  const files = [...fileInput.files];
+  // Clear the input so picking the same file again still fires change.
+  fileInput.value = '';
+  send(files);
+});
 ['dragover', 'dragenter'].forEach((ev) => drop.addEventListener(ev, (e) => {
   e.preventDefault(); drop.classList.add('over');
 }));
@@ -305,52 +350,138 @@ fileInput.addEventListener('change', () => send([...fileInput.files]));
 }));
 drop.addEventListener('drop', (e) => send([...e.dataTransfer.files]));
 
-function row(name) {
+const tally = { total: 0, imported: 0, duplicate: 0, error: 0, active: 0, queued: 0 };
+// The phone imports one book at a time anyway, and a big batch fired at once
+// just piles connections on it. Three in flight is enough to keep the pipe
+// busy without making a 50-file drop look like a denial of service.
+const MAX_ACTIVE = 3;
+const queue = [];
+let active = 0;
+
+function render() {
+  document.getElementById('s-total').textContent = tally.total;
+  document.getElementById('s-imported').textContent = tally.imported;
+  document.getElementById('s-duplicate').textContent = tally.duplicate;
+  document.getElementById('s-error').textContent = tally.error;
+  document.getElementById('s-pending').textContent = tally.active;
+  document.getElementById('s-pending-wrap').hidden = tally.active === 0;
+  document.getElementById('s-queued').textContent = tally.queued;
+  document.getElementById('s-queued-wrap').hidden = tally.queued === 0;
+  document.getElementById('summary').hidden = tally.total === 0;
+}
+
+function makeRow(name, cls, text) {
   const li = document.createElement('li');
-  li.innerHTML = '<span></span><div class="bar"><i></i></div><small>等待上传…</small>';
-  li.firstChild.textContent = name;
-  list.appendChild(li);
+  li.className = cls;
+  const fn = document.createElement('span');
+  fn.className = 'fname';
+  fn.textContent = name;
+  const small = document.createElement('small');
+  small.textContent = text;
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  const fill = document.createElement('i');
+  bar.appendChild(fill);
+  li.appendChild(fn);
+  li.appendChild(small);
+  li.appendChild(bar);
+  // Newest on top: a long batch must show the files being sent now.
+  list.insertBefore(li, list.firstChild);
   return li;
 }
 
-function send(files) {
-  for (const f of files) {
-    if (!/\.epub$/i.test(f.name)) { note(f.name, '跳过：不是 .epub 文件', 'err'); continue; }
-    upload(f);
-  }
+function settle(li, small, kind, msg) {
+  // The terminal XHR events can overlap (error then abort); count once.
+  if (!li.classList.contains('uploading')) return;
+  active--;
+  tally.active--;
+  tally[kind]++;
+  li.classList.remove('uploading');
+  li.classList.add(kind === 'imported' ? 'ok' : kind === 'duplicate' ? 'dup' : 'err');
+  const bar = li.querySelector('.bar');
+  if (bar) bar.remove();
+  small.textContent = msg;
+  render();
+  pump();
 }
 
-function upload(f) {
-  const li = row(f.name);
-  const small = li.querySelector('small');
+function startUpload(job) {
+  const f = job.file;
+  const li = job.li;
+  const small = job.small;
+  active++;
+  tally.active++;
+  li.classList.remove('queued');
+  li.classList.add('uploading');
+  small.textContent = '准备上传…';
   const bar = li.querySelector('.bar i');
   const fd = new FormData();
   fd.append('files', f, f.name);
   const xhr = new XMLHttpRequest();
   xhr.open('POST', '/upload');
   xhr.upload.addEventListener('progress', (e) => {
-    if (e.lengthComputable) bar.style.width = Math.round((e.loaded / e.total) * 100) + '%';
+    if (!e.lengthComputable) return;
+    const pct = Math.round((e.loaded / e.total) * 100);
+    bar.style.width = pct + '%';
+    small.textContent = '上传中 ' + pct + '%';
+  });
+  xhr.upload.addEventListener('load', () => {
+    bar.style.width = '100%';
+    small.textContent = '已上传，等待导入…';
   });
   xhr.addEventListener('load', () => {
-    li.querySelector('.bar').remove();
-    if (xhr.status !== 200) { li.classList.add('err'); small.textContent = '上传失败（HTTP ' + xhr.status + '）'; return; }
-    let res = {};
+    if (xhr.status !== 200) {
+      settle(li, small, 'error', '失败：上传失败（HTTP ' + xhr.status + '）');
+      return;
+    }
+    let res = null;
     try { res = JSON.parse(xhr.responseText); } catch (ignored) {}
-    const errs = (res.errors || []).filter((s) => s.startsWith(f.name));
-    if (errs.length) { li.classList.add('err'); small.textContent = errs[0]; return; }
-    const dups = (res.skipped || []).filter((s) => s.startsWith(f.name));
-    if (dups.length) { li.classList.add('dup'); small.textContent = dups[0]; return; }
-    li.classList.add('ok'); small.textContent = '已导入书架' + (res.lastTitle ? '：《' + res.lastTitle + '》' : '');
+    const r = res && Array.isArray(res.results) && res.results.length ? res.results[0] : null;
+    if (!r) { settle(li, small, 'error', '失败：服务端没有返回结果'); return; }
+    if (r.status === 'imported') {
+      settle(li, small, 'imported', '已导入' + (r.title ? '：《' + r.title + '》' : ''));
+    } else if (r.status === 'duplicate') {
+      settle(li, small, 'duplicate', '重复：' + (r.message || '已在书架'));
+    } else if (r.status === 'skipped') {
+      settle(li, small, 'error', '跳过：' + (r.message || '不支持的文件'));
+    } else {
+      settle(li, small, 'error', '失败：' + (r.message || '未知错误'));
+    }
   });
-  xhr.addEventListener('error', () => { li.classList.add('err'); small.textContent = '网络错误'; });
+  xhr.addEventListener('error', () => settle(li, small, 'error', '失败：网络错误，连接中断'));
+  xhr.addEventListener('abort', () => settle(li, small, 'error', '失败：上传被中断'));
   xhr.send(fd);
 }
 
-function note(name, msg, cls) {
-  const li = document.createElement('li');
-  li.className = cls;
-  li.textContent = name + ' — ' + msg;
-  list.appendChild(li);
+function pump() {
+  while (active < MAX_ACTIVE && queue.length) {
+    const job = queue.shift();
+    tally.queued--;
+    startUpload(job);
+  }
+  render();
+}
+
+function upload(f) {
+  tally.total++;
+  tally.queued++;
+  const li = makeRow(f.name, 'queued', '排队中…');
+  queue.push({ file: f, li: li, small: li.querySelector('small') });
+  pump();
+}
+
+function send(files) {
+  for (const f of files) {
+    if (!/\.epub$/i.test(f.name)) {
+      tally.total++;
+      tally.error++;
+      render();
+      const li = makeRow(f.name, 'err', '跳过：不是 .epub 文件');
+      li.querySelector('.bar').remove();
+      continue;
+    }
+    upload(f);
+  }
 }
 </script>
 </body>
